@@ -636,8 +636,8 @@ body {
             </form>
             <div class="demo-accounts">
                 <div class="demo-title">演示账号</div>
-                <div class="demo-row"><span>管理员</span><code>admin / 123</code></div>
-                <div class="demo-row"><span>收银员</span><code>cashier / 123</code></div>
+                <div class="demo-row"><span>管理员</span><code>admin / Admin@123</code></div>
+                <div class="demo-row"><span>收银员</span><code>cashier / Cashier@123</code></div>
             </div>
         </div>
     </div>
@@ -1309,7 +1309,7 @@ body {
 
 <script src="/static/bootstrap.bundle.min.js"></script>
 <script>
-const API = (/^https?:/.test(location.origin) ? location.origin : 'http://localhost:5000') + '/api';
+const API = (/^https?:/.test(location.origin) ? location.origin : 'http://localhost:8000') + '/api';
 const ADMIN = ['purchase', 'refund', 'audit', 'recommend'];
 let token = sessionStorage.getItem('token') || '';
 let user = JSON.parse(sessionStorage.getItem('user') || 'null');

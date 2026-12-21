@@ -1,15 +1,18 @@
 # 超市货物管理与销售系统后端接口
+import hashlib
 import os
 import re
 import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from functools import wraps
 
 from flask import Flask, g, jsonify, request
+from waitress import serve
 from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 
@@ -19,7 +22,13 @@ SCHEMA_PATH = os.path.join(BASE_DIR, "sql", "schema.sql")
 TOKEN_TTL = timedelta(hours=int(os.environ.get("TOKEN_TTL_HOURS", "12")))
 
 PAY_TYPES = ("现金", "微信", "支付宝")
-TOKENS = {}
+
+# 数据库中金额统一以「分」存储，接口层转换为元
+MONEY_FIELDS = {
+    "PurchasePrice", "SalePrice", "UnitPrice", "SubTotal", "TotalAmount",
+    "RefundAmount", "SaleTotal", "RefundTotal",
+    "TotalPurchaseCost", "TotalSaleRevenue",
+}
 
 # 退款原因分组，restock 为 False 表示退回商品不可上架、自动报损
 REASONS = [
@@ -79,12 +88,23 @@ def text(value, field, max_len=50, required=True):
 
 def money(value, field):
     try:
-        num = float(value)
+        num = Decimal(str(value))
     except (TypeError, ValueError):
         raise ApiError(f"{field}必须是数字")
-    if num < 0:
+    if not num.is_finite() or num < 0:
         raise ApiError(f"{field}不能为负数")
-    return round(num, 2)
+    return float(num.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def money_cents(value, field):
+    """把接口传入的元转换为数据库存储的整数分。"""
+    try:
+        num = Decimal(str(value))
+    except (TypeError, ValueError):
+        raise ApiError(f"{field}必须是数字")
+    if not num.is_finite() or num < 0:
+        raise ApiError(f"{field}不能为负数")
+    return int((num * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def integer(value, field, min_value=1):
@@ -128,17 +148,21 @@ def conv(v):
     return v
 
 
-def init_db():
-    """数据库文件不存在时按 schema.sql 自动建表；演示数据由 sql/seed.py 生成。"""
-    if os.path.exists(DB_PATH):
-        return
+def ensure_schema():
+    """启动时确保表结构存在（SQL 全部为 IF NOT EXISTS），并清理过期登录会话。"""
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     with open(SCHEMA_PATH, encoding="utf-8") as f:
         schema = f.read()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=5)
     try:
         conn.executescript(schema)
         conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA wal_autocheckpoint = 256")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute(
+            "DELETE FROM Sessions WHERE ExpiresAt <= ?",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -149,6 +173,7 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA wal_autocheckpoint = 256")
     return conn
 
 
@@ -158,7 +183,16 @@ def q_all(sql, params=None):
         cur = conn.cursor()
         cur.execute(sql, params or [])
         cols = [c[0] for c in cur.description]
-        return [{k: conv(v) for k, v in zip(cols, r)} for r in cur.fetchall()]
+        rows = []
+        for r in cur.fetchall():
+            row = {}
+            for k, v in zip(cols, r):
+                if k in MONEY_FIELDS and isinstance(v, (int, float)):
+                    row[k] = round(v / 100, 2)
+                else:
+                    row[k] = conv(v)
+            rows.append(row)
+        return rows
     finally:
         conn.close()
 
@@ -185,7 +219,7 @@ def tx():
         conn.close()
 
 
-init_db()
+ensure_schema()
 
 
 def page_args():
@@ -196,15 +230,28 @@ def page_args():
     return page, size
 
 
+def now_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def login_ok(fn):
     @wraps(fn)
     def wrap(*a, **kw):
         token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
-        info = TOKENS.get(token) if token else None
-        if not info or datetime.now() - info["login_time"] > TOKEN_TTL:
-            TOKENS.pop(token, None)
+        if not token:
             return jsonify({"status": "error", "message": "未登录或登录已过期，请重新登录"}), 401
-        g.user = info
+        row = q_one(
+            "SELECT Username AS username, Role AS role FROM Sessions "
+            "WHERE TokenHash = ? AND ExpiresAt > ?",
+            [token_hash(token), now_text()],
+        )
+        if not row:
+            return jsonify({"status": "error", "message": "未登录或登录已过期，请重新登录"}), 401
+        g.user = row
         return fn(*a, **kw)
     return wrap
 
@@ -247,18 +294,31 @@ def login():
     if not password:
         raise ApiError("密码不能为空")
     user = q_one("SELECT Username, Password, Role FROM Users WHERE Username = ?", [username])
-    if not user or user["Password"] != password:
+    if not user:
         raise ApiError("用户名或密码错误", 401)
-    token = secrets.token_hex(16)
-    now = datetime.now()
-    for old_token, info in list(TOKENS.items()):
-        if now - info["login_time"] > TOKEN_TTL:
-            TOKENS.pop(old_token, None)
-    TOKENS[token] = {
-        "username": user["Username"],
-        "role": user["Role"],
-        "login_time": now,
-    }
+    stored = user["Password"]
+    if stored.startswith(("pbkdf2:", "scrypt:")):
+        ok = check_password_hash(stored, password)
+    else:
+        # 兼容旧库中的明文密码，登录成功后自动升级为哈希
+        ok = secrets.compare_digest(stored, password)
+        if ok:
+            with tx() as cur:
+                cur.execute(
+                    "UPDATE Users SET Password = ? WHERE Username = ?",
+                    (generate_password_hash(password, method="pbkdf2:sha256"), username),
+                )
+    if not ok:
+        raise ApiError("用户名或密码错误", 401)
+
+    token = secrets.token_hex(32)
+    expires = (datetime.now() + TOKEN_TTL).strftime("%Y-%m-%d %H:%M:%S")
+    with tx() as cur:
+        cur.execute("DELETE FROM Sessions WHERE ExpiresAt <= ?", (now_text(),))
+        cur.execute(
+            "INSERT INTO Sessions (TokenHash, Username, Role, ExpiresAt) VALUES (?, ?, ?, ?)",
+            (token_hash(token), user["Username"], user["Role"], expires),
+        )
     return jsonify({"status": "success", "token": token, "username": user["Username"], "role": user["Role"]})
 
 
@@ -266,7 +326,8 @@ def login():
 @login_ok
 def logout():
     token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
-    TOKENS.pop(token, None)
+    with tx() as cur:
+        cur.execute("DELETE FROM Sessions WHERE TokenHash = ?", (token_hash(token),))
     return jsonify({"status": "success"})
 
 
@@ -363,9 +424,11 @@ def add_product():
     category = text(data.get("Category"), "分类", 30, required=False) or "未分类"
     cost = money(data.get("PurchasePrice"), "进货单价")
     price = money(data.get("SalePrice"), "销售单价")
+    cost_cents = money_cents(data.get("PurchasePrice"), "进货单价")
+    price_cents = money_cents(data.get("SalePrice"), "销售单价")
     stock = integer(data.get("Stock", 0), "库存", min_value=0)
     unit = text(data.get("Unit"), "单位", 10, required=False) or "件"
-    if price < cost:
+    if price_cents < cost_cents:
         raise ApiError("销售单价不能低于进货单价")
     with tx() as cur:
         cur.execute(
@@ -373,7 +436,7 @@ def add_product():
             INSERT INTO Products (ProductName, Category, PurchasePrice, SalePrice, Stock, InitialStock, Unit)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, category, cost, price, stock, stock, unit),
+            (name, category, cost_cents, price_cents, stock, stock, unit),
         )
         pid = cur.lastrowid
     return jsonify({
@@ -466,11 +529,13 @@ def add_purchase():
     if not isinstance(items, list) or not items:
         raise ApiError("进货明细不能为空")
     cleaned = []
-    total = 0.0
+    lines = []
+    total_cents = 0
     for i, item in enumerate(items, 1):
         pid = integer(item.get("ProductID"), f"第{i}行商品ID")
         qty = integer(item.get("Quantity"), f"第{i}行进货数量", min_value=1)
         price = money(item.get("UnitPrice"), f"第{i}行进货单价")
+        price_cents = money_cents(item.get("UnitPrice"), f"第{i}行进货单价")
         pdate = to_date(item.get("ProduceDate"), f"第{i}行生产日期")
         shelf_raw = item.get("ShelfLifeDays")
         shelf = None if shelf_raw in (None, "") else integer(shelf_raw, f"第{i}行保质期天数", min_value=0)
@@ -479,35 +544,36 @@ def add_purchase():
             raise ApiError(f"第{i}行商品不存在（ID={pid}）")
         if pdate and pdate > date.today():
             raise ApiError(f"第{i}行生产日期不能晚于今天")
-        sub = round(qty * price, 2)
-        total = round(total + sub, 2)
+        sub_cents = qty * price_cents
+        total_cents += sub_cents
+        produce_text = pdate.strftime("%Y-%m-%d") if pdate else None
         cleaned.append({
             "ProductID": pid, "ProductName": p["ProductName"], "Quantity": qty,
-            "UnitPrice": price, "SubTotal": sub,
-            "ProduceDate": pdate.strftime("%Y-%m-%d") if pdate else None,
-            "ShelfLifeDays": shelf,
+            "UnitPrice": price, "SubTotal": round(sub_cents / 100, 2),
+            "ProduceDate": produce_text, "ShelfLifeDays": shelf,
         })
+        lines.append((pid, qty, price_cents, produce_text, shelf))
     with tx() as cur:
         cur.execute(
             "INSERT INTO PurchaseOrders (Supplier, TotalAmount, Operator) VALUES (?, ?, ?)",
-            (supplier, total, operator),
+            (supplier, total_cents, operator),
         )
         oid = cur.lastrowid
-        for it in cleaned:
+        for pid, qty, price_cents, produce_text, shelf in lines:
             cur.execute(
                 "INSERT INTO PurchaseItems (OrderID, ProductID, Quantity, UnitPrice, ProduceDate, ShelfLifeDays) VALUES (?, ?, ?, ?, ?, ?)",
-                (oid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["ProduceDate"], it["ShelfLifeDays"]),
+                (oid, pid, qty, price_cents, produce_text, shelf),
             )
             cur.execute(
                 "UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?",
-                (it["Quantity"], it["ProductID"]),
+                (qty, pid),
             )
     return jsonify({
         "status": "success",
         "message": "进货单创建成功",
         "report": {
             "OrderID": oid, "Supplier": supplier, "Operator": operator,
-            "TotalAmount": total, "Items": cleaned,
+            "TotalAmount": round(total_cents / 100, 2), "Items": cleaned,
             "OrderTime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         },
     })
@@ -552,7 +618,7 @@ def purchase_list():
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
-        "order_count": int(stat["orders"]), "total_amount": float(stat["amount"] or 0),
+        "order_count": int(stat["orders"]), "total_amount": round(float(stat["amount"] or 0) / 100, 2),
     })
 
 
@@ -576,43 +642,51 @@ def add_sale():
         qty = integer(item.get("Quantity"), f"第{i}行数量", min_value=1)
         wanted[pid] = wanted.get(pid, 0) + qty
     cleaned = []
+    lines = []
     with tx() as cur:
         # 校验和扣减放在同一个 IMMEDIATE 事务内，避免并发收银把库存扣成负数
+        total_cents = 0
         for pid, qty in wanted.items():
-            cur.execute("SELECT ProductName, SalePrice, Stock FROM Products WHERE ProductID = ?", [pid])
+            cur.execute(
+                "SELECT ProductName, SalePrice AS SalePriceCents, Stock FROM Products WHERE ProductID = ?",
+                [pid],
+            )
             p = cur.fetchone()
             if not p:
                 raise ApiError(f"商品不存在（ID={pid}）")
             if qty > p["Stock"]:
                 raise ApiError(f"商品「{p['ProductName']}」库存不足：剩余 {p['Stock']}，需 {qty}")
-            price = float(p["SalePrice"])
+            price_cents = int(p["SalePriceCents"])
+            sub_cents = qty * price_cents
+            total_cents += sub_cents
             cleaned.append({
                 "ProductID": pid, "ProductName": p["ProductName"], "Quantity": qty,
-                "UnitPrice": price, "SubTotal": round(qty * price, 2),
+                "UnitPrice": round(price_cents / 100, 2),
+                "SubTotal": round(sub_cents / 100, 2),
             })
-        total = round(sum(x["SubTotal"] for x in cleaned), 2)
+            lines.append((pid, p["ProductName"], qty, price_cents, sub_cents))
         cur.execute(
             "INSERT INTO SalesOrders (TotalAmount, PayMethod, CustomerCount, Operator) VALUES (?, ?, ?, ?)",
-            (total, pay, customers, operator),
+            (total_cents, pay, customers, operator),
         )
         sid = cur.lastrowid
-        for it in cleaned:
+        for pid, name, qty, price_cents, sub_cents in lines:
             cur.execute(
                 "INSERT INTO SaleItems (SaleID, ProductID, Quantity, UnitPrice, SubTotal) VALUES (?, ?, ?, ?, ?)",
-                (sid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["SubTotal"]),
+                (sid, pid, qty, price_cents, sub_cents),
             )
             cur.execute(
                 "UPDATE Products SET Stock = Stock - ? WHERE ProductID = ? AND Stock >= ?",
-                (it["Quantity"], it["ProductID"], it["Quantity"]),
+                (qty, pid, qty),
             )
             if cur.rowcount != 1:
-                raise ApiError(f"商品「{it['ProductName']}」库存不足，请刷新后重试")
+                raise ApiError(f"商品「{name}」库存不足，请刷新后重试")
     return jsonify({
         "status": "success",
         "message": "收款成功",
         "report": {
             "SaleID": sid, "PayMethod": pay, "CustomerCount": customers, "Operator": operator,
-            "TotalAmount": total, "Items": cleaned,
+            "TotalAmount": round(total_cents / 100, 2), "Items": cleaned,
             "SaleTime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         },
     })
@@ -666,7 +740,7 @@ def sales_list():
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
-        "order_count": int(stat["orders"]), "total_amount": float(stat["amount"] or 0),
+        "order_count": int(stat["orders"]), "total_amount": round(float(stat["amount"] or 0) / 100, 2),
     })
 
 
@@ -735,7 +809,7 @@ def add_refund():
         # 可退数量校验与退款记账在同一事务内，避免并发重复退款
         cur.execute(
             """
-            SELECT si.Quantity AS SoldQty, si.UnitPrice, p.ProductName,
+            SELECT si.Quantity AS SoldQty, si.UnitPrice AS UnitPriceCents, p.ProductName,
                    IFNULL(r.RefundedQty, 0) AS RefundedQty
             FROM SaleItems si
             JOIN Products p ON si.ProductID = p.ProductID
@@ -752,14 +826,14 @@ def add_refund():
         left = item["SoldQty"] - item["RefundedQty"]
         if qty > left:
             raise ApiError(f"退款数量超出可退数量，该商品剩余可退 {left} 件")
-        price = float(item["UnitPrice"])
-        amount = round(qty * price, 2)
+        price_cents = int(item["UnitPriceCents"])
+        amount_cents = qty * price_cents
         cur.execute(
             """
             INSERT INTO Refunds (SaleID, ProductID, Quantity, RefundAmount, Reason, ReasonCategory, Restock, Operator)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (sid, pid, qty, amount, reason, category, 1 if restock else 0, operator),
+            (sid, pid, qty, amount_cents, reason, category, 1 if restock else 0, operator),
         )
         rid = cur.lastrowid
         aid = None
@@ -777,7 +851,8 @@ def add_refund():
         "message": "退款办理成功",
         "report": {
             "RefundID": rid, "SaleID": sid, "ProductName": item["ProductName"],
-            "Quantity": qty, "UnitPrice": price, "RefundAmount": amount,
+            "Quantity": qty, "UnitPrice": round(price_cents / 100, 2),
+            "RefundAmount": round(amount_cents / 100, 2),
             "Reason": reason, "ReasonCategory": category, "Restock": bool(restock),
             "StockChange": qty if restock else 0, "AdjustID": aid, "Operator": operator,
             "RefundTime": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -818,7 +893,7 @@ def refund_list():
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
-        "total_amount": float(stat["amount"] or 0),
+        "total_amount": round(float(stat["amount"] or 0) / 100, 2),
         "restock_count": int(stat["restocked"] or 0), "writeoff_count": int(stat["written"] or 0),
     })
 
@@ -913,10 +988,10 @@ def day_stats(day):
         [d0, d1],
     )
     return {
-        "sales": round(float(sale["sales"] or 0), 2),
+        "sales": round(int(sale["sales"] or 0) / 100, 2),
         "orders": int(sale["orders"] or 0),
         "customers": int(sale["customers"] or 0),
-        "refund_amount": round(float(refund["amount"] or 0), 2),
+        "refund_amount": round(int(refund["amount"] or 0) / 100, 2),
         "refund_count": int(refund["cnt"] or 0),
     }
 
@@ -942,7 +1017,7 @@ def trend_days(today):
         points.append({
             "label": f"{d.strftime('%m-%d')} 周{'一二三四五六日'[d.weekday()]}",
             "date": key,
-            "sales": round(float(r["sales"]), 2) if r else 0.0,
+            "sales": round(int(r["sales"] or 0) / 100, 2) if r else 0.0,
             "orders": int(r["orders"]) if r else 0,
             "customers": int(r["customers"]) if r else 0,
         })
@@ -977,7 +1052,7 @@ def trend_months(today):
         r = by_month.get((yy, mm))
         points.append({
             "label": f"{yy}-{mm:02d}",
-            "sales": round(float(r["sales"]), 2) if r else 0.0,
+            "sales": round(int(r["sales"] or 0) / 100, 2) if r else 0.0,
             "orders": int(r["orders"]) if r else 0,
             "customers": int(r["customers"]) if r else 0,
         })
@@ -1013,8 +1088,9 @@ def dashboard():
         """,
         [ys, ye],
     )
-    sales = float(year_sale["sales"] or 0)
-    refund_sum = float(year_refund["amount"] or 0)
+    sales_cents = int(year_sale["sales"] or 0)
+    refund_cents = int(year_refund["amount"] or 0)
+    cost_cents = int(year_cost["cost"] or 0)
     recs = restock_data()
     low = q_all("SELECT ProductID, ProductName, Category, Stock, Unit, SalePrice FROM Products WHERE Stock <= 10 ORDER BY Stock ASC, ProductID ASC")
     expiring = sorted(
@@ -1034,11 +1110,11 @@ def dashboard():
         "yesterday": day_stats(today - timedelta(days=1)),
         "year": {
             "start_date": ys, "end_date": today.strftime("%Y-%m-%d"),
-            "sales": round(sales, 2),
-            "net_income": round(sales - refund_sum - float(year_cost["cost"] or 0), 2),
+            "sales": round(sales_cents / 100, 2),
+            "net_income": round((sales_cents - refund_cents - cost_cents) / 100, 2),
             "orders": int(year_sale["orders"] or 0),
             "customers": int(year_sale["customers"] or 0),
-            "refund_amount": round(refund_sum, 2),
+            "refund_amount": round(refund_cents / 100, 2),
             "refund_count": int(year_refund["cnt"] or 0),
         },
         "trends": {"30d": trend_days(today), "12m": trend_months(today)},
@@ -1063,7 +1139,7 @@ def restock_data():
     max_avg = max(avg_map.values()) or 1.0
     rows = q_all(
         """
-        SELECT p.ProductID, p.ProductName, p.Stock, p.PurchasePrice,
+        SELECT p.ProductID, p.ProductName, p.Stock, p.PurchasePrice AS PurchasePriceCents,
                (
                    SELECT pi.ExpireDate
                    FROM PurchaseItems pi JOIN PurchaseOrders po ON po.OrderID = pi.OrderID
@@ -1144,7 +1220,7 @@ def restock_data():
             "CurrentStock": stock, "ValidStock": valid, "ExpiredStock": expired,
             "AvgDailySale": round(avg, 2), "SuggestStock": suggest,
             "SuggestOrderQty": qty,
-            "EstimatedCost": round(qty * float(r["PurchasePrice"] or 0), 2),
+            "EstimatedCost": round(qty * int(r["PurchasePriceCents"] or 0) / 100, 2),
             "ExpScore": exp_score, "HotScore": hot_score, "Weight": weight,
             "Priority": priority,
             "NearestExpireDate": str(expire)[:10] if expire else None,
@@ -1163,8 +1239,11 @@ def recommend():
 @app.route("/api/health", methods=["GET"])
 def health():
     try:
-        q_one("SELECT 1 AS ok")
-        return jsonify({"status": "success", "message": "ok", "database": "connected"})
+        row = q_one("SELECT MAX(SaleTime) AS latest_sale FROM SalesOrders")
+        return jsonify({
+            "status": "success", "message": "ok", "database": "connected",
+            "latest_sale_time": row["latest_sale"] if row else None,
+        })
     except Exception:
         return jsonify({"status": "error", "message": "数据库连接失败"}), 503
 
@@ -1175,8 +1254,9 @@ def index():
 
 
 if __name__ == "__main__":
-    app.run(
-        debug=os.environ.get("FLASK_DEBUG", "0") == "1",
-        host=os.environ.get("HOST", "0.0.0.0"),
-        port=int(os.environ.get("PORT", "5000")),
+    serve(
+        app,
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8000")),
+        threads=int(os.environ.get("THREADS", "8")),
     )

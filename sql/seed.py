@@ -13,6 +13,8 @@ import sys
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 
+from werkzeug.security import generate_password_hash
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -49,6 +51,11 @@ def create_schema(conn):
 
 
 def seed_products(conn):
+    # 数据库金额单位为分
+    rows = [
+        (pid, name, py, initials, cat, int(round(cost * 100)), int(round(price * 100)), unit)
+        for pid, name, py, initials, cat, cost, price, unit in PRODUCTS
+    ]
     conn.executemany(
         """
         INSERT INTO Products
@@ -56,11 +63,16 @@ def seed_products(conn):
              PurchasePrice, SalePrice, Stock, InitialStock, Unit)
         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
         """,
-        PRODUCTS,
+        rows,
     )
+    admin_password = os.environ.get("ADMIN_PASSWORD", "Admin@123")
+    cashier_password = os.environ.get("CASHIER_PASSWORD", "Cashier@123")
     conn.executemany(
         "INSERT INTO Users (Username, Password, Role) VALUES (?, ?, ?)",
-        [("admin", "123", "管理员"), ("cashier", "123", "收银员")],
+        [
+            ("admin", generate_password_hash(admin_password, method="pbkdf2:sha256"), "管理员"),
+            ("cashier", generate_password_hash(cashier_password, method="pbkdf2:sha256"), "收银员"),
+        ],
     )
 
 
@@ -105,7 +117,7 @@ def build_orders():
 
 def build_sales(orders):
     """按商品热度权重选品，生成销售单、销售明细和退款记录。"""
-    prices = {p[0]: p[6] for p in PRODUCTS}
+    prices = {p[0]: int(round(p[6] * 100)) for p in PRODUCTS}
     ticket = []
     for pid, (_, weight) in META.items():
         ticket.extend([pid] * weight)
@@ -123,11 +135,11 @@ def build_sales(orders):
             qty = 1 if rq < 74 else 2 if rq < 94 else 3
             counts[pid] += qty
 
-        total = 0.0
+        total = 0
         for pid, qty in counts.items():
             unit_price = prices[pid]
-            sub_total = round(qty * unit_price, 2)
-            total = round(total + sub_total, 2)
+            sub_total = qty * unit_price
+            total += sub_total
             item_rows.append((sale_id, pid, qty, unit_price, sub_total, sale_time))
             sold[pid] += qty
         sale_rows.append((sale_id, total, pay, customers, dt(sale_time), operator))
@@ -148,7 +160,7 @@ def build_sales(orders):
         refund_time = min(sale_time + timedelta(hours=2 + RNG.randrange(46)), now)
         operator = "admin" if RNG.randrange(10) == 2 else "cashier"
         refund_seed.append(
-            (refund_time, sale_id, pid, round(unit_price, 2), reason, category, restock, operator)
+            (refund_time, sale_id, pid, unit_price, reason, category, restock, operator)
         )
 
     refund_seed.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -194,7 +206,6 @@ def build_plan(sold, refund_rows, adj_rows):
         adj_qty[row[0]] += row[1]
 
     plan = {}
-    prices = {p[0]: p[5] for p in PRODUCTS}
     for pid in range(1, 247):
         sold_qty = sold.get(pid, 0)
         net = sold_qty - refund_qty.get(pid, 0)
@@ -214,15 +225,17 @@ def build_plan(sold, refund_rows, adj_rows):
         else:
             purchase_qty = purchase_default
             initial_stock = initial_calc
-        plan[pid] = (final_stock, purchase_qty, initial_stock, prices[pid])
+        plan[pid] = (final_stock, purchase_qty, initial_stock)
     return plan
 
 
 def build_purchases(plan):
     """生鲜/乳品/肉禽蛋/烘焙每周配送 2 次，其余每周 1 次。"""
     category_products = defaultdict(list)
-    for pid, name, _py, _ini, cat, cost, _price, _unit in PRODUCTS:
+    prices = {}
+    for pid, _name, _py, _ini, cat, _cost, price, _unit in PRODUCTS:
         category_products[cat].append(pid)
+        prices[pid] = int(round(price * 100))
 
     deliveries = []
     for category, supplier, per_week, offset1, offset2 in SUPPLIERS:
@@ -234,7 +247,7 @@ def build_purchases(plan):
         count = len(dates)
 
         for pid in category_products[category]:
-            _final, purchase_qty, _initial, unit_price = plan[pid]
+            _final, purchase_qty, _initial = plan[pid]
             if purchase_qty <= 0:
                 continue
             base, remainder = divmod(purchase_qty, count)
@@ -244,10 +257,10 @@ def build_purchases(plan):
                     continue
                 produce_date = delivery_date - timedelta(days=RNG.randrange(2))
                 deliveries.append(
-                    (supplier, delivery_date, pid, qty, unit_price, d(produce_date), META[pid][0])
+                    (supplier, delivery_date, pid, qty, prices[pid], d(produce_date), META[pid][0])
                 )
 
-    grouped = defaultdict(float)
+    grouped = defaultdict(int)
     for supplier, delivery_date, _pid, qty, price, _produce, _shelf in deliveries:
         grouped[(supplier, delivery_date)] += qty * price
 
@@ -257,7 +270,7 @@ def build_purchases(plan):
             delivery_date, time(7, 0)
         ) + timedelta(minutes=30 + RNG.randrange(90))
         operator = "cashier" if RNG.randrange(4) == 0 else "admin"
-        orders.append((order_time, supplier, delivery_date, round(total, 2), operator))
+        orders.append((order_time, supplier, delivery_date, total, operator))
     orders.sort(key=lambda x: (x[0], x[1], x[2]))
 
     order_map = {}
@@ -293,7 +306,7 @@ def main():
 
         conn.executemany(
             "UPDATE Products SET Stock = ?, InitialStock = ? WHERE ProductID = ?",
-            [(final, initial, pid) for pid, (final, _p, initial, _u) in plan.items()],
+            [(final, initial, pid) for pid, (final, _p, initial) in plan.items()],
         )
         conn.executemany(
             """

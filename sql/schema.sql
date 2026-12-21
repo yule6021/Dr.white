@@ -5,8 +5,8 @@ CREATE TABLE IF NOT EXISTS Products (
     ProductID INTEGER PRIMARY KEY AUTOINCREMENT,
     ProductName TEXT NOT NULL,
     Category TEXT,
-    PurchasePrice REAL NOT NULL,                 -- 进货参考单价
-    SalePrice REAL NOT NULL,                     -- 销售单价
+    PurchasePrice INTEGER NOT NULL,              -- 进货参考单价（分）
+    SalePrice INTEGER NOT NULL,                  -- 销售单价（分）
     Stock INTEGER NOT NULL DEFAULT 0,            -- 当前库存
     InitialStock INTEGER NOT NULL DEFAULT 0,     -- 期初库存（建账时）
     Unit TEXT NOT NULL DEFAULT '件',
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS Products (
 CREATE TABLE IF NOT EXISTS PurchaseOrders (
     OrderID INTEGER PRIMARY KEY AUTOINCREMENT,
     Supplier TEXT NOT NULL,
-    TotalAmount REAL NOT NULL CHECK (TotalAmount >= 0),
+    TotalAmount INTEGER NOT NULL CHECK (TotalAmount >= 0),
     Operator TEXT NOT NULL,
     OrderTime TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS PurchaseItems (
     OrderID INTEGER NOT NULL REFERENCES PurchaseOrders(OrderID),
     ProductID INTEGER NOT NULL REFERENCES Products(ProductID),
     Quantity INTEGER NOT NULL CHECK (Quantity > 0),
-    UnitPrice REAL NOT NULL CHECK (UnitPrice >= 0),
+    UnitPrice INTEGER NOT NULL CHECK (UnitPrice >= 0),
     ProduceDate TEXT,
     ShelfLifeDays INTEGER CHECK (ShelfLifeDays IS NULL OR ShelfLifeDays >= 0),
     ExpireDate TEXT GENERATED ALWAYS AS (
@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS PurchaseItems (
 -- 销售单主表
 CREATE TABLE IF NOT EXISTS SalesOrders (
     SaleID INTEGER PRIMARY KEY AUTOINCREMENT,
-    TotalAmount REAL NOT NULL CHECK (TotalAmount >= 0),
+    TotalAmount INTEGER NOT NULL CHECK (TotalAmount >= 0),
     PayMethod TEXT NOT NULL DEFAULT '现金',
     CustomerCount INTEGER NOT NULL DEFAULT 1 CHECK (CustomerCount >= 1),
     SaleTime TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -59,8 +59,8 @@ CREATE TABLE IF NOT EXISTS SaleItems (
     SaleID INTEGER NOT NULL REFERENCES SalesOrders(SaleID),
     ProductID INTEGER NOT NULL REFERENCES Products(ProductID),
     Quantity INTEGER NOT NULL CHECK (Quantity > 0),
-    UnitPrice REAL NOT NULL CHECK (UnitPrice >= 0),
-    SubTotal REAL NOT NULL CHECK (SubTotal >= 0)
+    UnitPrice INTEGER NOT NULL CHECK (UnitPrice >= 0),
+    SubTotal INTEGER NOT NULL CHECK (SubTotal >= 0)
 );
 
 -- 退款表
@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS Refunds (
     SaleID INTEGER NOT NULL REFERENCES SalesOrders(SaleID),
     ProductID INTEGER NOT NULL REFERENCES Products(ProductID),
     Quantity INTEGER NOT NULL CHECK (Quantity > 0),
-    RefundAmount REAL NOT NULL CHECK (RefundAmount >= 0),
+    RefundAmount INTEGER NOT NULL CHECK (RefundAmount >= 0),
     Reason TEXT NOT NULL,                        -- 预设标签，或无标签时的手动备注
     ReasonCategory TEXT NOT NULL DEFAULT '其他', -- 质量问题 / 超市差错 / 顾客原因 / 其他
     Restock INTEGER NOT NULL DEFAULT 1 CHECK (Restock IN (0, 1)),
@@ -87,12 +87,20 @@ CREATE TABLE IF NOT EXISTS StockAdjustments (
     AdjustTime TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
--- 用户表
+-- 用户表（Password 保存 werkzeug 生成的密码哈希）
 CREATE TABLE IF NOT EXISTS Users (
     UserID INTEGER PRIMARY KEY AUTOINCREMENT,
     Username TEXT NOT NULL UNIQUE,
     Password TEXT NOT NULL,
     Role TEXT NOT NULL DEFAULT '收银员'
+);
+
+-- 登录会话表（只保存令牌的 SHA-256，服务重启或多进程部署后仍然有效）
+CREATE TABLE IF NOT EXISTS Sessions (
+    TokenHash TEXT PRIMARY KEY,
+    Username TEXT NOT NULL,
+    Role TEXT NOT NULL,
+    ExpiresAt TEXT NOT NULL
 );
 
 -- 常用查询索引
@@ -108,3 +116,4 @@ CREATE INDEX IF NOT EXISTS IX_Refunds_ProductID ON Refunds(ProductID);
 CREATE INDEX IF NOT EXISTS IX_Refunds_RefundTime ON Refunds(RefundTime);
 CREATE INDEX IF NOT EXISTS IX_StockAdjustments_ProductID ON StockAdjustments(ProductID);
 CREATE INDEX IF NOT EXISTS IX_StockAdjustments_AdjustTime ON StockAdjustments(AdjustTime);
+CREATE INDEX IF NOT EXISTS IX_Sessions_ExpiresAt ON Sessions(ExpiresAt);

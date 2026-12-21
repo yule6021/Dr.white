@@ -2,7 +2,7 @@
 
 基于 Flask 与 SQLite 的超市进销存系统。前端为单页应用，包含商品管理、进货管理、收银台、销售账单、退款管理、库存调整、货款审核、进货推荐和数据看板。
 
-SQLite 数据库文件由 Python 内置驱动直接访问，不需要安装 SQL Server 或 ODBC 驱动。单机部署一个 Flask 服务，多台收银机通过浏览器访问同一个服务即可。
+SQLite 数据库文件由 Python 内置驱动直接访问，不需要安装 SQL Server 或 ODBC 驱动。单机部署一个服务进程，多台收银机通过浏览器访问同一个服务即可。
 
 ## 环境
 
@@ -17,32 +17,77 @@ SQLite 数据库文件由 Python 内置驱动直接访问，不需要安装 SQL 
 python -m pip install -r requirements.txt
 ```
 
-2. 初始化数据库并生成演示数据（会删除并重建 `supermarket.db`）：
-
-```bash
-python sql/seed.py
-```
-
-3. 启动服务：
+2. 启动服务（仓库自带演示数据库，可直接启动）：
 
 ```bash
 python app.py
 ```
 
-浏览器访问 http://127.0.0.1:5000
+浏览器访问 http://127.0.0.1:8000
 
-演示账号：
+如果需要当前日期的演示流水（仓库中的数据库是固定日期的快照，隔天看板「今日」会为空），先重建数据库：
 
-- 管理员：`admin / 123`
-- 收银员：`cashier / 123`
+```bash
+python sql/seed.py
+```
 
-数据库文件默认为项目根目录下的 `supermarket.db`，可用环境变量 `DB_PATH` 指定其他路径；令牌有效期可用 `TOKEN_TTL_HOURS` 调整（默认 12 小时）；监听地址和端口可用 `HOST`、`PORT` 修改。`/api/health` 用于检查数据库连接。
+演示账号（密码以哈希形式保存）：
 
-## 多人收银说明
+- 管理员：`admin / Admin@123`
+- 收银员：`cashier / Cashier@123`
 
-- 适用于「一个 Flask 服务 + 多台收银机浏览器」的单店场景。数据库使用 WAL 模式并设置 `busy_timeout`，写操作由 SQLite 串行化；收银、退款、库存调整都在 `BEGIN IMMEDIATE` 事务内完成校验和扣减，避免并发超卖或重复退款。
+重建数据时可用环境变量覆盖密码：`ADMIN_PASSWORD`、`CASHIER_PASSWORD`。
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DB_PATH` | `./supermarket.db` | 数据库文件路径 |
+| `HOST` | `127.0.0.1` | 监听地址，局域网访问设为 `0.0.0.0` |
+| `PORT` | `8000` | 监听端口 |
+| `THREADS` | `8` | waitress 工作线程数 |
+| `TOKEN_TTL_HOURS` | `12` | 登录令牌有效期 |
+
+`/api/health` 返回数据库连接状态和最新销售时间，可用于检查数据库是否为空或过期。
+
+## 局域网多人收银
+
+- 服务使用 waitress 单进程多线程运行（不是 Flask 开发服务器）。固定使用一个进程，不要用多进程方式启动多个 app 实例；SQLite 写操作本身会串行化，多进程只会增加锁竞争。
+- 收银、退款、库存调整都在 `BEGIN IMMEDIATE` 事务内完成校验和扣减，避免并发超卖或重复退款；数据库开启 WAL 与 `busy_timeout`。
+- 局域网使用示例：
+
+```bash
+HOST=0.0.0.0 PORT=8000 python app.py
+```
+
+  然后让收银机访问 `http://服务器内网IP:8000`。注意这是明文 HTTP。
+
+- **正式使用请在前面加 HTTPS 反向代理**（waitress 不负责 TLS），例如 Caddy：
+
+```caddyfile
+cashier.example.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+  或者只允许可信内网访问，并在防火墙层面限制 8000 端口。
+
 - 不要把 `supermarket.db` 放在 SMB/NFS 网络共享盘或 iCloud/Dropbox 等同步目录中，也不要让多台机器各自启动服务直接读写同一个数据库文件；需要多机部署时请改用 PostgreSQL/SQL Server。
-- 备份建议停服后复制 `supermarket.db`，或执行 `sqlite3 supermarket.db "VACUUM INTO 'backup.db'"`。
+
+## 数据库与提交
+
+- 金额在数据库中统一以整数「分」存储，接口返回时转换为元，避免浮点累计误差。
+- 登录会话保存在 `Sessions` 表，只存储令牌的 SHA-256；服务重启后仍然有效，多线程/多进程读取也一致。过期会话会在启动和登录时清理。
+- 数据库使用 WAL 模式时，最新事务可能还在 `-wal` 文件中。**提交数据库前请先停止服务**，再执行：
+
+```bash
+python sql/snapshot.py
+git add supermarket.db
+```
+
+  该脚本会 checkpoint 并用 `VACUUM INTO` 生成独立快照，替换主库并清理 WAL 文件，确保提交的 `.db` 包含全部数据。
+- 备份同理：停服后复制 `supermarket.db`，或执行 `sqlite3 supermarket.db "VACUUM INTO 'backup.db'"`。
+- `sql/seed.py` 会删除并重建 `supermarket.db`；重建后该文件在 git 中会显示为已修改，这是预期行为。
 
 ## 功能说明
 
@@ -60,7 +105,7 @@ python app.py
 
 ```
 Dr.white/
-├─ app.py                 后端接口
+├─ app.py                 后端接口（waitress 启动）
 ├─ supermarket.db         SQLite 数据库（seed.py 生成，随仓库提交）
 ├─ static/
 │  ├─ index.html          前端页面
@@ -68,7 +113,8 @@ Dr.white/
 ├─ sql/
 │  ├─ schema.sql          SQLite 建表脚本
 │  ├─ seed.py             重建数据库并生成一年演示流水
-│  └─ seed_data.py        演示商品/供应商常量
+│  ├─ seed_data.py        演示商品/供应商常量
+│  └─ snapshot.py         生成可提交的数据库快照
 ├─ requirements.txt
 └─ README.md
 ```
@@ -76,6 +122,5 @@ Dr.white/
 ## 说明
 
 - 库存只能通过进货、销售、退款和库存调整变动，商品档案不提供直接改写库存的入口。
-- 数据库中的密码为演示用明文，令牌保存在进程内存中并带过期时间，重启服务后需要重新登录。
+- 演示账号密码为哈希存储；首次启动后请在正式环境修改密码。令牌默认 12 小时过期。
 - 销售成本按商品当前进货价估算，未实现批次成本核算。
-- SQLite 的金额以 `REAL` 存储，沿用原有两位小数四舍五入逻辑；如需严格财务精度，可将金额改为整数分存储。

@@ -6,3 +6,4 @@ __pycache__/
 # SQLite 运行时临时文件（数据库文件 supermarket.db 随仓库提交）
 *.db-wal
 *.db-shm
+*.snapshot
