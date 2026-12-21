@@ -700,6 +700,7 @@ body {
                     <span class="badge role-badge" id="sidebar-role">--</span>
                 </div>
             </div>
+            <button class="btn btn-outline-light w-100 mb-2" onclick="openPassword()">修改密码</button>
             <button class="btn btn-outline-light w-100" onclick="logout()">退出登录</button>
         </div>
     </aside>
@@ -1081,7 +1082,7 @@ body {
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content">
             <div class="modal-header">
-                <h5 class="modal-title">新增商品</h5>
+                <h5 class="modal-title" id="product-modal-title">新增商品</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
@@ -1103,7 +1104,7 @@ body {
                         <input type="number" class="form-control" id="product-sale" min="0" step="0.01">
                     </div>
                 </div>
-                <div class="row">
+                <div class="row" id="product-stock-wrap">
                     <div class="col-6 mb-3">
                         <label class="form-label">初始库存</label>
                         <input type="number" class="form-control" id="product-stock" min="0" step="1" value="0">
@@ -1113,12 +1114,43 @@ body {
                         <input type="text" class="form-control" id="product-unit" maxlength="10" value="件">
                     </div>
                 </div>
-                <div class="form-text mb-2">初始库存将作为期初库存参与账面核对。</div>
+                <div class="form-text mb-2" id="product-stock-note">初始库存将以「期初建账」调整流水记录，参与账面核对。</div>
                 <div id="product-error" class="alert alert-danger py-2 d-none"></div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
                 <button type="button" class="btn btn-primary" onclick="saveProduct()">保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="passwordModal" tabindex="-1">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">修改密码</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label">原密码</label>
+                    <input type="password" class="form-control" id="pwd-old" maxlength="200" autocomplete="current-password">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">新密码</label>
+                    <input type="password" class="form-control" id="pwd-new" maxlength="200" autocomplete="new-password">
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">确认新密码</label>
+                    <input type="password" class="form-control" id="pwd-confirm" maxlength="200" autocomplete="new-password">
+                </div>
+                <div class="form-text mb-2">至少 8 个字符；修改后其它设备上的登录会话会失效。</div>
+                <div id="pwd-error" class="alert alert-danger py-2 d-none"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" onclick="savePassword()">保存</button>
             </div>
         </div>
     </div>
@@ -1316,7 +1348,7 @@ let user = JSON.parse(sessionStorage.getItem('user') || 'null');
 let goods = [], cart = [], charts = {}, dash = null;
 let range = '30d', metric = 'sales', cat = '全部';
 let reasons = null, picked = { tag: '', custom: false };
-let sPage = 1, pPage = 1, rPage = 1;
+let sPage = 1, pPage = 1, rPage = 1, editingProduct = 0;
 
 function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -1824,7 +1856,8 @@ function drawProducts() {
         const badge = p.Stock <= 10
             ? `<span class="badge badge-stock-low">${p.Stock} ${esc(p.Unit)}</span>`
             : `<span class="badge badge-stock-ok">${p.Stock} ${esc(p.Unit)}</span>`;
-        const ops = admin ? `<button class="btn btn-sm btn-outline-warning me-1" onclick="openAdjust(${p.ProductID})">库存调整</button>
+        const ops = admin ? `<button class="btn btn-sm btn-outline-primary me-1" onclick="editProduct(${p.ProductID})">编辑</button>
+            <button class="btn btn-sm btn-outline-warning me-1" onclick="openAdjust(${p.ProductID})">库存调整</button>
             <button class="btn btn-sm btn-outline-danger" onclick="delProduct(${p.ProductID})">删除</button>` : '';
         return `<tr>
             <td>${p.ProductID}</td>
@@ -1893,14 +1926,36 @@ function drawBatches(data) {
 }
 
 function newProduct() {
+    editingProduct = 0;
     clearErr('product-error');
+    document.getElementById('product-modal-title').textContent = '新增商品';
     document.getElementById('product-name').value = '';
     document.getElementById('product-category').value = '';
     document.getElementById('product-purchase').value = '';
     document.getElementById('product-sale').value = '';
     document.getElementById('product-stock').value = 0;
+    document.getElementById('product-stock').disabled = false;
+    document.getElementById('product-stock-note').textContent = '初始库存将以「期初建账」调整流水记录，参与账面核对。';
     document.getElementById('product-unit').value = '件';
     getCats();
+}
+
+function editProduct(id) {
+    const p = goods.find(x => x.ProductID === id);
+    if (!p) { tip('商品数据已刷新，请重试', 'error'); return; }
+    editingProduct = id;
+    clearErr('product-error');
+    document.getElementById('product-modal-title').textContent = '编辑商品';
+    document.getElementById('product-name').value = p.ProductName || '';
+    document.getElementById('product-category').value = p.Category || '';
+    document.getElementById('product-purchase').value = Number(p.PurchasePrice).toFixed(2);
+    document.getElementById('product-sale').value = Number(p.SalePrice).toFixed(2);
+    document.getElementById('product-stock').value = p.Stock;
+    document.getElementById('product-stock').disabled = true;
+    document.getElementById('product-stock-note').textContent = '库存只能通过进货、销售、退款和库存调整变动。';
+    document.getElementById('product-unit').value = p.Unit || '件';
+    getCats();
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('productModal')).show();
 }
 
 async function getCats() {
@@ -1922,18 +1977,47 @@ async function saveProduct() {
     if (!name) return err('product-error', '商品名称不能为空');
     if (isNaN(purchase) || purchase < 0) return err('product-error', '进货单价必须为非负数字');
     if (isNaN(sale) || sale < 0) return err('product-error', '销售单价必须为非负数字');
-    if (sale < purchase) return err('product-error', '销售单价不能低于进货单价');
-    if (!Number.isInteger(stock) || stock < 0) return err('product-error', '库存必须为非负整数');
+    if (!editingProduct && (!Number.isInteger(stock) || stock < 0)) {
+        return err('product-error', '库存必须为非负整数');
+    }
+    const payload = {
+        ProductName: name, Category: category, PurchasePrice: purchase,
+        SalePrice: sale, Unit: unit
+    };
+    if (!editingProduct) payload.Stock = stock;
     try {
-        await req('POST', '/products', {
-            ProductName: name, Category: category, PurchasePrice: purchase,
-            SalePrice: sale, Unit: unit, Stock: stock
-        });
-        tip('商品新增成功');
+        await req(editingProduct ? 'PUT' : 'POST',
+            editingProduct ? '/products/' + editingProduct : '/products', payload);
+        tip(editingProduct ? '商品信息已更新' : '商品新增成功');
         bootstrap.Modal.getInstance(document.getElementById('productModal')).hide();
+        editingProduct = 0;
         getProducts();
     } catch (e) {
         err('product-error', e.message);
+    }
+}
+
+function openPassword() {
+    clearErr('pwd-error');
+    document.getElementById('pwd-old').value = '';
+    document.getElementById('pwd-new').value = '';
+    document.getElementById('pwd-confirm').value = '';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('passwordModal')).show();
+}
+
+async function savePassword() {
+    clearErr('pwd-error');
+    const oldPassword = document.getElementById('pwd-old').value;
+    const newPassword = document.getElementById('pwd-new').value;
+    const confirm = document.getElementById('pwd-confirm').value;
+    if (newPassword.length < 8) return err('pwd-error', '新密码至少需要 8 个字符');
+    if (newPassword !== confirm) return err('pwd-error', '两次输入的新密码不一致');
+    try {
+        await req('POST', '/password', { OldPassword: oldPassword, NewPassword: newPassword });
+        bootstrap.Modal.getInstance(document.getElementById('passwordModal')).hide();
+        tip('密码修改成功');
+    } catch (e) {
+        err('pwd-error', e.message);
     }
 }
 

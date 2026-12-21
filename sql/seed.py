@@ -10,6 +10,11 @@ import os
 import random
 import sqlite3
 import sys
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 
@@ -22,6 +27,8 @@ from seed_data import LOW_STOCK, META, PRODUCTS, SUPPLIERS  # noqa: E402
 
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "supermarket.db")
 SCHEMA_PATH = os.path.join(BASE_DIR, "sql", "schema.sql")
+SCHEMA_VERSION = 3
+LOCK_PATH = DB_PATH + ".lock"
 
 TODAY = date.today()
 START = TODAY - timedelta(days=364)
@@ -36,6 +43,18 @@ def dt(value):
 
 def d(value):
     return value.strftime("%Y-%m-%d")
+
+
+def acquire_db_lock():
+    if fcntl is None:
+        return None
+    lock_file = open(LOCK_PATH, "a+")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        raise SystemExit("数据库正在被服务进程使用，请先停止 app.py 再重建")
+    return lock_file
 
 
 def remove_db():
@@ -67,6 +86,9 @@ def seed_products(conn):
     )
     admin_password = os.environ.get("ADMIN_PASSWORD", "Admin@123")
     cashier_password = os.environ.get("CASHIER_PASSWORD", "Cashier@123")
+    for label, password in (("ADMIN_PASSWORD", admin_password), ("CASHIER_PASSWORD", cashier_password)):
+        if not 8 <= len(password) <= 200:
+            raise SystemExit(f"{label} 长度必须在 8 到 200 个字符之间")
     conn.executemany(
         "INSERT INTO Users (Username, Password, Role) VALUES (?, ?, ?)",
         [
@@ -287,6 +309,7 @@ def main():
     if not os.path.exists(SCHEMA_PATH):
         raise SystemExit(f"找不到建表脚本：{SCHEMA_PATH}")
 
+    lock_file = acquire_db_lock()
     print(f"重建数据库：{DB_PATH}")
     remove_db()
 
@@ -355,6 +378,7 @@ def main():
             adj_rows,
         )
         conn.commit()
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -369,6 +393,8 @@ def main():
             counts[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
     finally:
         conn.close()
+        if lock_file:
+            lock_file.close()
 
     print("商品：{Products}，用户：{Users}".format(**counts))
     print("进货单：{PurchaseOrders}，进货明细：{PurchaseItems}".format(**counts))

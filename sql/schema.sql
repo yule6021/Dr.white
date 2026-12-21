@@ -15,7 +15,6 @@ CREATE TABLE IF NOT EXISTS Products (
     CreateTime TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     CONSTRAINT CK_Products_PurchasePrice CHECK (PurchasePrice >= 0),
     CONSTRAINT CK_Products_SalePrice CHECK (SalePrice >= 0),
-    CONSTRAINT CK_Products_Price CHECK (SalePrice >= PurchasePrice),
     CONSTRAINT CK_Products_Stock CHECK (Stock >= 0),
     CONSTRAINT CK_Products_InitialStock CHECK (InitialStock >= 0)
 );

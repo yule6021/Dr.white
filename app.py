@@ -4,14 +4,22 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from functools import wraps
 
+try:
+    import fcntl
+except ImportError:  # Windows 开发环境无 fcntl，部署环境为 Ubuntu
+    fcntl = None
+
 from flask import Flask, g, jsonify, request
 from waitress import serve
 from werkzeug.exceptions import HTTPException
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
@@ -19,9 +27,20 @@ app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "supermarket.db")
 SCHEMA_PATH = os.path.join(BASE_DIR, "sql", "schema.sql")
+SCHEMA_VERSION = 3
 TOKEN_TTL = timedelta(hours=int(os.environ.get("TOKEN_TTL_HOURS", "12")))
 
+# 反向代理（Caddy/Nginx）部署时设为 1，waitress 才能拿到真实协议和客户端 IP
+if os.environ.get("TRUST_PROXY", "0") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
 PAY_TYPES = ("现金", "微信", "支付宝")
+
+# 登录失败限流：单进程内存实现（与 waitress 单进程部署方式一致）
+LOGIN_MAX_FAILURES = max(1, int(os.environ.get("LOGIN_MAX_FAILURES", "5")))
+LOGIN_WINDOW = max(1, int(os.environ.get("LOGIN_WINDOW_SECONDS", "300")))
+LOGIN_FAILURES = {}
+LOGIN_LOCK = threading.Lock()
 
 # 数据库中金额统一以「分」存储，接口层转换为元
 MONEY_FIELDS = {
@@ -148,14 +167,36 @@ def conv(v):
     return v
 
 
-def ensure_schema():
-    """启动时确保表结构存在（SQL 全部为 IF NOT EXISTS），并清理过期登录会话。"""
+def acquire_db_lock():
+    """持有数据库文件锁，防止服务运行期间执行 seed/snapshot。"""
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    if fcntl is None:
+        return None
+    lock_file = open(DB_PATH + ".lock", "a+")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        raise RuntimeError("数据库已被另一个服务进程占用，请先停止已有实例")
+    return lock_file
+
+
+def ensure_schema():
+    """校验 schema 版本、补齐表结构并清理过期登录会话。"""
+    existed = os.path.exists(DB_PATH)
     with open(SCHEMA_PATH, encoding="utf-8") as f:
         schema = f.read()
     conn = sqlite3.connect(DB_PATH, timeout=5)
     try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if existed and version != SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库结构版本不匹配（当前 {version}，需要 {SCHEMA_VERSION}），"
+                "请运行 python sql/seed.py 重建数据库"
+            )
         conn.executescript(schema)
+        if not existed:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA wal_autocheckpoint = 256")
         conn.execute("PRAGMA busy_timeout = 5000")
@@ -219,6 +260,7 @@ def tx():
         conn.close()
 
 
+DB_LOCK = acquire_db_lock()
 ensure_schema()
 
 
@@ -266,6 +308,25 @@ def admin_ok(fn):
     return wrap
 
 
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    resp.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; connect-src 'self'; font-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    )
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    if request.is_secure:
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return resp
+
+
 @app.errorhandler(ApiError)
 def on_api_error(e):
     return jsonify({"status": "error", "message": e.message}), e.code
@@ -277,6 +338,15 @@ def on_integrity_error(e):
     return jsonify({"status": "error", "message": "数据校验失败，库存或金额不满足约束，请刷新后重试"}), 400
 
 
+@app.errorhandler(sqlite3.OperationalError)
+def on_operational_error(e):
+    app.logger.warning("数据库繁忙或不可用：%s", e)
+    resp = jsonify({"status": "error", "message": "数据库繁忙或不可用，请稍后重试"})
+    resp.status_code = 503
+    resp.headers["Retry-After"] = "3"
+    return resp
+
+
 @app.errorhandler(Exception)
 def on_error(e):
     if isinstance(e, HTTPException):
@@ -286,30 +356,74 @@ def on_error(e):
 
 
 # ---------- 登录与基础数据 ----------
+def password_matches(stored, password):
+    if stored.startswith(("pbkdf2:", "scrypt:")):
+        return check_password_hash(stored, password)
+    return secrets.compare_digest(stored, password)
+
+
+def login_key(username):
+    return f"{request.remote_addr or '-'}|{username}"
+
+
+def login_retry_after(key):
+    now = time.monotonic()
+    with LOGIN_LOCK:
+        times = [t for t in LOGIN_FAILURES.get(key, []) if now - t < LOGIN_WINDOW]
+        if times:
+            LOGIN_FAILURES[key] = times
+        else:
+            LOGIN_FAILURES.pop(key, None)
+        if len(times) >= LOGIN_MAX_FAILURES:
+            return int(LOGIN_WINDOW - (now - times[0])) + 1
+    return 0
+
+
+def record_login_failure(key):
+    now = time.monotonic()
+    with LOGIN_LOCK:
+        times = [t for t in LOGIN_FAILURES.get(key, []) if now - t < LOGIN_WINDOW]
+        times.append(now)
+        LOGIN_FAILURES[key] = times
+        if len(LOGIN_FAILURES) > 10000:
+            for stale in [k for k, v in LOGIN_FAILURES.items() if not v or now - v[-1] > LOGIN_WINDOW]:
+                LOGIN_FAILURES.pop(stale, None)
+
+
+def clear_login_failures(key):
+    with LOGIN_LOCK:
+        LOGIN_FAILURES.pop(key, None)
+
+
 @app.route("/api/login", methods=["POST"])
 def login():
     data = body()
     username = text(data.get("Username"), "用户名", 20)
-    password = text(data.get("Password"), "密码", 50, required=False)
+    password = text(data.get("Password"), "密码", 200, required=False)
     if not password:
         raise ApiError("密码不能为空")
+
+    key = login_key(username)
+    retry_after = login_retry_after(key)
+    if retry_after:
+        resp = jsonify({"status": "error", "message": f"登录失败次数过多，请 {retry_after} 秒后再试"})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
     user = q_one("SELECT Username, Password, Role FROM Users WHERE Username = ?", [username])
-    if not user:
-        raise ApiError("用户名或密码错误", 401)
-    stored = user["Password"]
-    if stored.startswith(("pbkdf2:", "scrypt:")):
-        ok = check_password_hash(stored, password)
-    else:
+    ok = bool(user) and password_matches(user["Password"], password)
+    if ok and not user["Password"].startswith(("pbkdf2:", "scrypt:")):
         # 兼容旧库中的明文密码，登录成功后自动升级为哈希
-        ok = secrets.compare_digest(stored, password)
-        if ok:
-            with tx() as cur:
-                cur.execute(
-                    "UPDATE Users SET Password = ? WHERE Username = ?",
-                    (generate_password_hash(password, method="pbkdf2:sha256"), username),
-                )
+        with tx() as cur:
+            cur.execute(
+                "UPDATE Users SET Password = ? WHERE Username = ?",
+                (generate_password_hash(password, method="pbkdf2:sha256"), username),
+            )
     if not ok:
+        record_login_failure(key)
         raise ApiError("用户名或密码错误", 401)
+    clear_login_failures(key)
 
     token = secrets.token_hex(32)
     expires = (datetime.now() + TOKEN_TTL).strftime("%Y-%m-%d %H:%M:%S")
@@ -329,6 +443,34 @@ def logout():
     with tx() as cur:
         cur.execute("DELETE FROM Sessions WHERE TokenHash = ?", (token_hash(token),))
     return jsonify({"status": "success"})
+
+
+@app.route("/api/password", methods=["POST"])
+@login_ok
+def change_password():
+    data = body()
+    old_password = text(data.get("OldPassword"), "原密码", 200)
+    new_password = text(data.get("NewPassword"), "新密码", 200)
+    if len(new_password) < 8:
+        raise ApiError("新密码至少需要 8 个字符")
+    if new_password == old_password:
+        raise ApiError("新密码不能与原密码相同")
+    user = q_one("SELECT Password FROM Users WHERE Username = ?", [g.user["username"]])
+    if not user or not password_matches(user["Password"], old_password):
+        raise ApiError("原密码错误", 400)
+
+    token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
+    with tx() as cur:
+        cur.execute(
+            "UPDATE Users SET Password = ? WHERE Username = ?",
+            (generate_password_hash(new_password, method="pbkdf2:sha256"), g.user["username"]),
+        )
+        # 保留当前会话，其它设备上的旧会话全部失效
+        cur.execute(
+            "DELETE FROM Sessions WHERE Username = ? AND TokenHash <> ?",
+            (g.user["username"], token_hash(token)),
+        )
+    return jsonify({"status": "success", "message": "密码修改成功"})
 
 
 @app.route("/api/categories", methods=["GET"])
@@ -428,24 +570,61 @@ def add_product():
     price_cents = money_cents(data.get("SalePrice"), "销售单价")
     stock = integer(data.get("Stock", 0), "库存", min_value=0)
     unit = text(data.get("Unit"), "单位", 10, required=False) or "件"
-    if price_cents < cost_cents:
-        raise ApiError("销售单价不能低于进货单价")
     with tx() as cur:
         cur.execute(
             """
             INSERT INTO Products (ProductName, Category, PurchasePrice, SalePrice, Stock, InitialStock, Unit)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
             """,
-            (name, category, cost_cents, price_cents, stock, stock, unit),
+            (name, category, cost_cents, price_cents, stock, unit),
         )
         pid = cur.lastrowid
+        if stock:
+            # 初始库存通过「期初建账」调整流水记录，保证库存变动有据可查
+            cur.execute(
+                "INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator) VALUES (?, ?, ?, ?)",
+                (pid, stock, "期初建账", g.user["username"]),
+            )
     return jsonify({
         "status": "success",
         "message": "商品新增成功",
         "product": {
             "ProductID": pid, "ProductName": name, "Category": category,
             "PurchasePrice": cost, "SalePrice": price,
-            "Stock": stock, "InitialStock": stock, "Unit": unit,
+            "Stock": stock, "InitialStock": 0, "Unit": unit,
+        },
+    })
+
+
+@app.route("/api/products/<int:pid>", methods=["PUT"])
+@admin_ok
+def edit_product(pid):
+    data = body()
+    name = text(data.get("ProductName"), "商品名称", 50)
+    category = text(data.get("Category"), "分类", 30, required=False) or "未分类"
+    cost_cents = money_cents(data.get("PurchasePrice"), "进货单价")
+    price_cents = money_cents(data.get("SalePrice"), "销售单价")
+    unit = text(data.get("Unit"), "单位", 10, required=False) or "件"
+    with tx() as cur:
+        cur.execute("SELECT ProductID FROM Products WHERE ProductID = ?", [pid])
+        if not cur.fetchone():
+            raise ApiError("商品不存在", 404)
+        cur.execute(
+            """
+            UPDATE Products
+               SET ProductName = ?, Category = ?, PurchasePrice = ?, SalePrice = ?, Unit = ?
+             WHERE ProductID = ?
+            """,
+            (name, category, cost_cents, price_cents, unit, pid),
+        )
+    return jsonify({
+        "status": "success",
+        "message": "商品信息已更新",
+        "product": {
+            "ProductID": pid, "ProductName": name, "Category": category,
+            "PurchasePrice": money(data.get("PurchasePrice"), "进货单价"),
+            "SalePrice": money(data.get("SalePrice"), "销售单价"),
+            "Unit": unit,
         },
     })
 
@@ -453,20 +632,26 @@ def add_product():
 @app.route("/api/products/<int:pid>", methods=["DELETE"])
 @admin_ok
 def delete_product(pid):
-    if not q_one("SELECT ProductID FROM Products WHERE ProductID = ?", [pid]):
-        raise ApiError("商品不存在", 404)
-    used = q_one(
-        """
-        SELECT (SELECT COUNT(*) FROM PurchaseItems WHERE ProductID = ?)
-             + (SELECT COUNT(*) FROM SaleItems WHERE ProductID = ?)
-             + (SELECT COUNT(*) FROM Refunds WHERE ProductID = ?)
-             + (SELECT COUNT(*) FROM StockAdjustments WHERE ProductID = ?) AS n
-        """,
-        [pid] * 4,
-    )
-    if used["n"] > 0:
-        raise ApiError("该商品已有进货/销售/退款/库存调整记录，不允许删除，可将库存调整为0")
     with tx() as cur:
+        cur.execute(
+            """
+            SELECT p.Stock,
+                   (SELECT COUNT(*) FROM PurchaseItems WHERE ProductID = p.ProductID)
+                 + (SELECT COUNT(*) FROM SaleItems WHERE ProductID = p.ProductID)
+                 + (SELECT COUNT(*) FROM Refunds WHERE ProductID = p.ProductID) AS n
+            FROM Products p WHERE p.ProductID = ?
+            """,
+            [pid],
+        )
+        used = cur.fetchone()
+        if not used:
+            raise ApiError("商品不存在", 404)
+        if used["n"] > 0:
+            raise ApiError("该商品已有进货/销售/退款记录，不允许删除，可将库存调整为0")
+        if used["Stock"] != 0:
+            raise ApiError(f"该商品当前库存为 {used['Stock']}，请先调整为0再删除")
+        # 仅剩库存调整流水时允许删除，用于纠正建档错误
+        cur.execute("DELETE FROM StockAdjustments WHERE ProductID = ?", [pid])
         cur.execute("DELETE FROM Products WHERE ProductID = ?", [pid])
     return jsonify({"status": "success", "message": "商品已删除"})
 
@@ -565,8 +750,8 @@ def add_purchase():
                 (oid, pid, qty, price_cents, produce_text, shelf),
             )
             cur.execute(
-                "UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?",
-                (qty, pid),
+                "UPDATE Products SET Stock = Stock + ?, PurchasePrice = ? WHERE ProductID = ?",
+                (qty, price_cents, pid),
             )
     return jsonify({
         "status": "success",
@@ -597,8 +782,6 @@ def purchase_list():
         where = (" WHERE (p.ProductName LIKE ? OR po.Supplier LIKE ? OR CAST(po.OrderID AS TEXT) LIKE ?"
                  " OR p.Pinyin LIKE ? OR p.PinyinInitials LIKE ?)")
         args = [like] * 5
-    if request.args.get("page") is None:
-        return jsonify(q_all(base + where + " ORDER BY po.OrderTime DESC, po.OrderID DESC, pi.ItemID ASC", args))
     page, size = page_args()
     stat = q_one(
         """
@@ -718,8 +901,6 @@ def sales_list():
         JOIN SaleItems si ON so.SaleID = si.SaleID
         JOIN Products p ON si.ProductID = p.ProductID
     """
-    if request.args.get("page") is None:
-        return jsonify(q_all(base + where + " ORDER BY so.SaleTime DESC, so.SaleID DESC, si.ItemID DESC", params))
     page, size = page_args()
     stat = q_one(
         """
@@ -872,8 +1053,6 @@ def refund_list():
                  " OR CAST(r.SaleID AS TEXT) LIKE ? OR CAST(r.RefundID AS TEXT) LIKE ?"
                  " OR r.Operator LIKE ? OR p.Pinyin LIKE ? OR p.PinyinInitials LIKE ?)")
         args = [like] * 8
-    if request.args.get("page") is None:
-        return jsonify(q_all(base + where + " ORDER BY r.RefundTime DESC, r.RefundID DESC", args))
     page, size = page_args()
     stat = q_one(
         """

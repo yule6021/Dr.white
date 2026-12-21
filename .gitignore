@@ -1,5 +1,6 @@
 .workbuddy/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 ~$*.doc
 
@@ -7,3 +8,4 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.snapshot
+*.lock
