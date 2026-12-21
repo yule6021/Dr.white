@@ -3,7 +3,6 @@ __pycache__/
 *.py[cod]
 ~$*.doc
 
-# SQLite 数据库文件（由 sql/seed.py 生成）
-*.db
+# SQLite 运行时临时文件（数据库文件 supermarket.db 随仓库提交）
 *.db-wal
 *.db-shm

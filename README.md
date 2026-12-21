@@ -61,7 +61,7 @@ python app.py
 ```
 Dr.white/
 ├─ app.py                 后端接口
-├─ supermarket.db         SQLite 数据库（seed.py 生成，不提交）
+├─ supermarket.db         SQLite 数据库（seed.py 生成，随仓库提交）
 ├─ static/
 │  ├─ index.html          前端页面
 │  └─ *.min.js / *.min.css Bootstrap、ECharts 本地文件
