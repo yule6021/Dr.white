@@ -2,3 +2,8 @@
 __pycache__/
 *.py[cod]
 ~$*.doc
+
+# SQLite 数据库文件（由 sql/seed.py 生成）
+*.db
+*.db-wal
+*.db-shm

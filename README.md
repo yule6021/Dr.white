@@ -1,26 +1,31 @@
 # 超市货物管理与销售系统
 
-基于 Flask 与 SQL Server 的超市进销存系统。前端为单页应用，包含商品管理、进货管理、收银台、销售账单、退款管理、库存调整、货款审核、进货推荐和数据看板。
+基于 Flask 与 SQLite 的超市进销存系统。前端为单页应用，包含商品管理、进货管理、收银台、销售账单、退款管理、库存调整、货款审核、进货推荐和数据看板。
+
+SQLite 数据库文件由 Python 内置驱动直接访问，不需要安装 SQL Server 或 ODBC 驱动。单机部署一个 Flask 服务，多台收银机通过浏览器访问同一个服务即可。
 
 ## 环境
 
 - Python 3.10+
-- SQL Server（本地使用 `.\SQLEXPRESS`）
-- ODBC Driver 17 for SQL Server
+- 无数据库服务依赖（Python 内置 `sqlite3`）
 
 ## 运行
 
-1. 初始化数据库（会重建 `SupermarketDB`），在项目根目录依次执行：
+1. 安装依赖：
 
-```bat
-sqlcmd -S .\SQLEXPRESS -U sa -P 你的密码 -C -b -i sql\build.sql -f 65001
-sqlcmd -S .\SQLEXPRESS -U sa -P 你的密码 -C -b -i sql\data.sql -f 65001
+```bash
+python -m pip install -r requirements.txt
 ```
 
-2. 安装依赖并启动：
+2. 初始化数据库并生成演示数据（会删除并重建 `supermarket.db`）：
 
-```bat
-python -m pip install -r requirements.txt
+```bash
+python sql/seed.py
+```
+
+3. 启动服务：
+
+```bash
 python app.py
 ```
 
@@ -31,7 +36,13 @@ python app.py
 - 管理员：`admin / 123`
 - 收银员：`cashier / 123`
 
-数据库连接信息写在 `app.py` 顶部，可用环境变量 `DB_SERVER`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`、`DB_DRIVER` 覆盖；监听地址和端口可用 `HOST`、`PORT` 修改。`/api/health` 用于检查数据库连接。
+数据库文件默认为项目根目录下的 `supermarket.db`，可用环境变量 `DB_PATH` 指定其他路径；令牌有效期可用 `TOKEN_TTL_HOURS` 调整（默认 12 小时）；监听地址和端口可用 `HOST`、`PORT` 修改。`/api/health` 用于检查数据库连接。
+
+## 多人收银说明
+
+- 适用于「一个 Flask 服务 + 多台收银机浏览器」的单店场景。数据库使用 WAL 模式并设置 `busy_timeout`，写操作由 SQLite 串行化；收银、退款、库存调整都在 `BEGIN IMMEDIATE` 事务内完成校验和扣减，避免并发超卖或重复退款。
+- 不要把 `supermarket.db` 放在 SMB/NFS 网络共享盘或 iCloud/Dropbox 等同步目录中，也不要让多台机器各自启动服务直接读写同一个数据库文件；需要多机部署时请改用 PostgreSQL/SQL Server。
+- 备份建议停服后复制 `supermarket.db`，或执行 `sqlite3 supermarket.db "VACUUM INTO 'backup.db'"`。
 
 ## 功能说明
 
@@ -48,14 +59,16 @@ python app.py
 ## 目录
 
 ```
-shop/
+Dr.white/
 ├─ app.py                 后端接口
+├─ supermarket.db         SQLite 数据库（seed.py 生成，不提交）
 ├─ static/
 │  ├─ index.html          前端页面
 │  └─ *.min.js / *.min.css Bootstrap、ECharts 本地文件
 ├─ sql/
-│  ├─ build.sql           建库建表
-│  └─ data.sql            演示数据
+│  ├─ schema.sql          SQLite 建表脚本
+│  ├─ seed.py             重建数据库并生成一年演示流水
+│  └─ seed_data.py        演示商品/供应商常量
 ├─ requirements.txt
 └─ README.md
 ```
@@ -63,5 +76,6 @@ shop/
 ## 说明
 
 - 库存只能通过进货、销售、退款和库存调整变动，商品档案不提供直接改写库存的入口。
-- 数据库中的密码为演示用明文，令牌保存在进程内存中，重启服务后需要重新登录。
+- 数据库中的密码为演示用明文，令牌保存在进程内存中并带过期时间，重启服务后需要重新登录。
 - 销售成本按商品当前进货价估算，未实现批次成本核算。
+- SQLite 的金额以 `REAL` 存储，沿用原有两位小数四舍五入逻辑；如需严格财务精度，可将金额改为整数分存储。

@@ -2,22 +2,21 @@
 import os
 import re
 import secrets
+import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
 from decimal import Decimal
 from functools import wraps
 
-import pyodbc
 from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 app = Flask(__name__)
 
-DB_SERVER = os.environ.get("DB_SERVER", r"localhost\SQLEXPRESS")
-DB_NAME = os.environ.get("DB_NAME", "SupermarketDB")
-DB_USER = os.environ.get("DB_USER", "sa")
-DB_PASS = os.environ.get("DB_PASSWORD", "3387342699Yb")
-DB_DRIVER = os.environ.get("DB_DRIVER", "{ODBC Driver 17 for SQL Server}")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "supermarket.db")
+SCHEMA_PATH = os.path.join(BASE_DIR, "sql", "schema.sql")
+TOKEN_TTL = timedelta(hours=int(os.environ.get("TOKEN_TTL_HOURS", "12")))
 
 PAY_TYPES = ("现金", "微信", "支付宝")
 TOKENS = {}
@@ -129,11 +128,28 @@ def conv(v):
     return v
 
 
+def init_db():
+    """数据库文件不存在时按 schema.sql 自动建表；演示数据由 sql/seed.py 生成。"""
+    if os.path.exists(DB_PATH):
+        return
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    with open(SCHEMA_PATH, encoding="utf-8") as f:
+        schema = f.read()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.executescript(schema)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def db():
-    return pyodbc.connect(
-        f"DRIVER={DB_DRIVER};SERVER={DB_SERVER};DATABASE={DB_NAME};"
-        f"UID={DB_USER};PWD={DB_PASS}"
-    )
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    return conn
 
 
 def q_all(sql, params=None):
@@ -154,16 +170,22 @@ def q_one(sql, params=None):
 
 @contextmanager
 def tx():
-    """多条写操作放在一个事务里，出错回滚，结束后关闭连接。"""
+    """写事务：BEGIN IMMEDIATE 先取写锁，SQLite 单写者下避免校验后互踩。"""
     conn = db()
+    conn.isolation_level = None
+    cur = conn.cursor()
     try:
-        yield conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        yield cur
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+
+init_db()
 
 
 def page_args():
@@ -178,9 +200,11 @@ def login_ok(fn):
     @wraps(fn)
     def wrap(*a, **kw):
         token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
-        if not token or token not in TOKENS:
+        info = TOKENS.get(token) if token else None
+        if not info or datetime.now() - info["login_time"] > TOKEN_TTL:
+            TOKENS.pop(token, None)
             return jsonify({"status": "error", "message": "未登录或登录已过期，请重新登录"}), 401
-        g.user = TOKENS[token]
+        g.user = info
         return fn(*a, **kw)
     return wrap
 
@@ -198,6 +222,12 @@ def admin_ok(fn):
 @app.errorhandler(ApiError)
 def on_api_error(e):
     return jsonify({"status": "error", "message": e.message}), e.code
+
+
+@app.errorhandler(sqlite3.IntegrityError)
+def on_integrity_error(e):
+    app.logger.warning("数据库约束校验失败：%s", e)
+    return jsonify({"status": "error", "message": "数据校验失败，库存或金额不满足约束，请刷新后重试"}), 400
 
 
 @app.errorhandler(Exception)
@@ -220,10 +250,14 @@ def login():
     if not user or user["Password"] != password:
         raise ApiError("用户名或密码错误", 401)
     token = secrets.token_hex(16)
+    now = datetime.now()
+    for old_token, info in list(TOKENS.items()):
+        if now - info["login_time"] > TOKEN_TTL:
+            TOKENS.pop(old_token, None)
     TOKENS[token] = {
         "username": user["Username"],
         "role": user["Role"],
-        "login_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "login_time": now,
     }
     return jsonify({"status": "success", "token": token, "username": user["Username"], "role": user["Role"]})
 
@@ -253,10 +287,10 @@ def operator_stats():
     rows = q_all(
         """
         SELECT u.Username,
-               ISNULL(s.SaleCount, 0) AS SaleCount,
-               ISNULL(s.SaleTotal, 0) AS SaleTotal,
-               ISNULL(r.RefundCount, 0) AS RefundCount,
-               ISNULL(r.RefundTotal, 0) AS RefundTotal
+               IFNULL(s.SaleCount, 0) AS SaleCount,
+               IFNULL(s.SaleTotal, 0) AS SaleTotal,
+               IFNULL(r.RefundCount, 0) AS RefundCount,
+               IFNULL(r.RefundTotal, 0) AS RefundTotal
         FROM Users u
         LEFT JOIN (
             SELECT Operator, COUNT(SaleID) AS SaleCount, SUM(TotalAmount) AS SaleTotal
@@ -337,11 +371,11 @@ def add_product():
         cur.execute(
             """
             INSERT INTO Products (ProductName, Category, PurchasePrice, SalePrice, Stock, InitialStock, Unit)
-            OUTPUT INSERTED.ProductID VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            name, category, cost, price, stock, stock, unit,
+            (name, category, cost, price, stock, stock, unit),
         )
-        pid = cur.fetchval()
+        pid = cur.lastrowid
     return jsonify({
         "status": "success",
         "message": "商品新增成功",
@@ -427,7 +461,7 @@ def batches(pid):
 def add_purchase():
     data = body()
     supplier = text(data.get("Supplier"), "供应商", 50)
-    operator = text(data.get("Operator"), "操作员", 20, required=False) or g.user["username"]
+    operator = g.user["username"]
     items = data.get("Items")
     if not isinstance(items, list) or not items:
         raise ApiError("进货明细不能为空")
@@ -438,7 +472,8 @@ def add_purchase():
         qty = integer(item.get("Quantity"), f"第{i}行进货数量", min_value=1)
         price = money(item.get("UnitPrice"), f"第{i}行进货单价")
         pdate = to_date(item.get("ProduceDate"), f"第{i}行生产日期")
-        shelf = integer(item.get("ShelfLifeDays", 0), f"第{i}行保质期天数", min_value=0)
+        shelf_raw = item.get("ShelfLifeDays")
+        shelf = None if shelf_raw in (None, "") else integer(shelf_raw, f"第{i}行保质期天数", min_value=0)
         p = q_one("SELECT ProductName FROM Products WHERE ProductID = ?", [pid])
         if not p:
             raise ApiError(f"第{i}行商品不存在（ID={pid}）")
@@ -454,16 +489,19 @@ def add_purchase():
         })
     with tx() as cur:
         cur.execute(
-            "INSERT INTO PurchaseOrders (Supplier, TotalAmount, Operator) OUTPUT INSERTED.OrderID VALUES (?, ?, ?)",
-            supplier, total, operator,
+            "INSERT INTO PurchaseOrders (Supplier, TotalAmount, Operator) VALUES (?, ?, ?)",
+            (supplier, total, operator),
         )
-        oid = cur.fetchval()
+        oid = cur.lastrowid
         for it in cleaned:
             cur.execute(
                 "INSERT INTO PurchaseItems (OrderID, ProductID, Quantity, UnitPrice, ProduceDate, ShelfLifeDays) VALUES (?, ?, ?, ?, ?, ?)",
-                oid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["ProduceDate"], it["ShelfLifeDays"],
+                (oid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["ProduceDate"], it["ShelfLifeDays"]),
             )
-            cur.execute("UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?", it["Quantity"], it["ProductID"])
+            cur.execute(
+                "UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?",
+                (it["Quantity"], it["ProductID"]),
+            )
     return jsonify({
         "status": "success",
         "message": "进货单创建成功",
@@ -490,7 +528,7 @@ def purchase_list():
     where, args = "", []
     if kw:
         like = f"%{kw}%"
-        where = (" WHERE (p.ProductName LIKE ? OR po.Supplier LIKE ? OR CAST(po.OrderID AS VARCHAR(20)) LIKE ?"
+        where = (" WHERE (p.ProductName LIKE ? OR po.Supplier LIKE ? OR CAST(po.OrderID AS TEXT) LIKE ?"
                  " OR p.Pinyin LIKE ? OR p.PinyinInitials LIKE ?)")
         args = [like] * 5
     if request.args.get("page") is None:
@@ -499,7 +537,7 @@ def purchase_list():
     stat = q_one(
         """
         SELECT COUNT(*) AS n, COUNT(DISTINCT po.OrderID) AS orders,
-               ISNULL(SUM(pi.Quantity * pi.UnitPrice), 0) AS amount
+               IFNULL(SUM(pi.Quantity * pi.UnitPrice), 0) AS amount
         FROM PurchaseOrders po JOIN PurchaseItems pi ON po.OrderID = pi.OrderID
         JOIN Products p ON pi.ProductID = p.ProductID
         """ + where,
@@ -509,8 +547,8 @@ def purchase_list():
     pages = max(1, (total + size - 1) // size)
     page = min(page, pages)
     rows = q_all(
-        base + where + " ORDER BY po.OrderTime DESC, po.OrderID DESC, pi.ItemID ASC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
-        args + [(page - 1) * size, size],
+        base + where + " ORDER BY po.OrderTime DESC, po.OrderID DESC, pi.ItemID ASC LIMIT ? OFFSET ?",
+        args + [size, (page - 1) * size],
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
@@ -527,7 +565,7 @@ def add_sale():
     if pay not in PAY_TYPES:
         raise ApiError(f"支付方式必须为：{'/'.join(PAY_TYPES)}")
     customers = integer(data.get("CustomerCount", 1), "客流人数", min_value=1)
-    operator = text(data.get("Operator"), "操作员", 20, required=False) or g.user["username"]
+    operator = g.user["username"]
     items = data.get("Items")
     if not isinstance(items, list) or not items:
         raise ApiError("购物车为空，无法结算")
@@ -538,30 +576,37 @@ def add_sale():
         qty = integer(item.get("Quantity"), f"第{i}行数量", min_value=1)
         wanted[pid] = wanted.get(pid, 0) + qty
     cleaned = []
-    for pid, qty in wanted.items():
-        p = q_one("SELECT ProductName, SalePrice, Stock FROM Products WHERE ProductID = ?", [pid])
-        if not p:
-            raise ApiError(f"商品不存在（ID={pid}）")
-        if qty > p["Stock"]:
-            raise ApiError(f"商品「{p['ProductName']}」库存不足：剩余 {p['Stock']}，需 {qty}")
-        price = float(p["SalePrice"])
-        cleaned.append({
-            "ProductID": pid, "ProductName": p["ProductName"], "Quantity": qty,
-            "UnitPrice": price, "SubTotal": round(qty * price, 2),
-        })
-    total = round(sum(x["SubTotal"] for x in cleaned), 2)
     with tx() as cur:
+        # 校验和扣减放在同一个 IMMEDIATE 事务内，避免并发收银把库存扣成负数
+        for pid, qty in wanted.items():
+            cur.execute("SELECT ProductName, SalePrice, Stock FROM Products WHERE ProductID = ?", [pid])
+            p = cur.fetchone()
+            if not p:
+                raise ApiError(f"商品不存在（ID={pid}）")
+            if qty > p["Stock"]:
+                raise ApiError(f"商品「{p['ProductName']}」库存不足：剩余 {p['Stock']}，需 {qty}")
+            price = float(p["SalePrice"])
+            cleaned.append({
+                "ProductID": pid, "ProductName": p["ProductName"], "Quantity": qty,
+                "UnitPrice": price, "SubTotal": round(qty * price, 2),
+            })
+        total = round(sum(x["SubTotal"] for x in cleaned), 2)
         cur.execute(
-            "INSERT INTO SalesOrders (TotalAmount, PayMethod, CustomerCount, Operator) OUTPUT INSERTED.SaleID VALUES (?, ?, ?, ?)",
-            total, pay, customers, operator,
+            "INSERT INTO SalesOrders (TotalAmount, PayMethod, CustomerCount, Operator) VALUES (?, ?, ?, ?)",
+            (total, pay, customers, operator),
         )
-        sid = cur.fetchval()
+        sid = cur.lastrowid
         for it in cleaned:
             cur.execute(
                 "INSERT INTO SaleItems (SaleID, ProductID, Quantity, UnitPrice, SubTotal) VALUES (?, ?, ?, ?, ?)",
-                sid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["SubTotal"],
+                (sid, it["ProductID"], it["Quantity"], it["UnitPrice"], it["SubTotal"]),
             )
-            cur.execute("UPDATE Products SET Stock = Stock - ? WHERE ProductID = ?", it["Quantity"], it["ProductID"])
+            cur.execute(
+                "UPDATE Products SET Stock = Stock - ? WHERE ProductID = ? AND Stock >= ?",
+                (it["Quantity"], it["ProductID"], it["Quantity"]),
+            )
+            if cur.rowcount != 1:
+                raise ApiError(f"商品「{it['ProductName']}」库存不足，请刷新后重试")
     return jsonify({
         "status": "success",
         "message": "收款成功",
@@ -605,7 +650,7 @@ def sales_list():
     stat = q_one(
         """
         SELECT COUNT(*) AS n, COUNT(DISTINCT so.SaleID) AS orders,
-               ISNULL(SUM(si.SubTotal), 0) AS amount
+               IFNULL(SUM(si.SubTotal), 0) AS amount
         FROM SalesOrders so
         JOIN SaleItems si ON so.SaleID = si.SaleID
         JOIN Products p ON si.ProductID = p.ProductID
@@ -616,8 +661,8 @@ def sales_list():
     pages = max(1, (total + size - 1) // size)
     page = min(page, pages)
     rows = q_all(
-        base + where + " ORDER BY so.SaleTime DESC, so.SaleID DESC, si.ItemID DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
-        params + [(page - 1) * size, size],
+        base + where + " ORDER BY so.SaleTime DESC, so.SaleID DESC, si.ItemID DESC LIMIT ? OFFSET ?",
+        params + [size, (page - 1) * size],
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
@@ -631,8 +676,8 @@ def recent_orders():
     limit = min(integer(request.args.get("limit", 100), "返回条数", min_value=1), 300)
     return jsonify(q_all(
         """
-        SELECT TOP (?) SaleID, TotalAmount, PayMethod, CustomerCount, SaleTime, Operator
-        FROM SalesOrders ORDER BY SaleTime DESC, SaleID DESC
+        SELECT SaleID, TotalAmount, PayMethod, CustomerCount, SaleTime, Operator
+        FROM SalesOrders ORDER BY SaleTime DESC, SaleID DESC LIMIT ?
         """,
         [limit],
     ))
@@ -647,7 +692,7 @@ def sale_items(sid):
     items = q_all(
         """
         SELECT si.ProductID, p.ProductName, si.Quantity, si.UnitPrice, si.SubTotal,
-               ISNULL(r.RefundedQty, 0) AS RefundedQty
+               IFNULL(r.RefundedQty, 0) AS RefundedQty
         FROM SaleItems si
         JOIN Products p ON si.ProductID = p.ProductID
         LEFT JOIN (
@@ -676,7 +721,7 @@ def add_refund():
     qty = integer(data.get("Quantity"), "退款数量", min_value=1)
     tag = text(data.get("ReasonTag"), "退款原因标签", 20, required=False)
     note = text(data.get("ReasonNote") or data.get("Reason"), "退款原因备注", 100, required=False)
-    operator = text(data.get("Operator"), "操作员", 20, required=False) or g.user["username"]
+    operator = g.user["username"]
     if tag:
         if tag not in TAG_INFO:
             raise ApiError("退款原因标签不在预设分类中，请重新选择")
@@ -686,45 +731,47 @@ def add_refund():
             raise ApiError("请选择退款原因标签；如无对应情况，请手动填写退款备注")
         reason, category = note, OTHER_CAT
         restock = flag(data["Restock"], "退回商品是否可上架") if data.get("Restock") is not None else True
-    item = q_one(
-        """
-        SELECT si.Quantity AS SoldQty, si.UnitPrice, p.ProductName,
-               ISNULL(r.RefundedQty, 0) AS RefundedQty
-        FROM SaleItems si
-        JOIN Products p ON si.ProductID = p.ProductID
-        LEFT JOIN (
-            SELECT SaleID, ProductID, SUM(Quantity) AS RefundedQty FROM Refunds GROUP BY SaleID, ProductID
-        ) r ON si.SaleID = r.SaleID AND si.ProductID = r.ProductID
-        WHERE si.SaleID = ? AND si.ProductID = ?
-        """,
-        [sid, pid],
-    )
-    if not item:
-        raise ApiError("原销售单中不存在该商品，无法退款")
-    left = item["SoldQty"] - item["RefundedQty"]
-    if qty > left:
-        raise ApiError(f"退款数量超出可退数量，该商品剩余可退 {left} 件")
-    price = float(item["UnitPrice"])
-    amount = round(qty * price, 2)
     with tx() as cur:
+        # 可退数量校验与退款记账在同一事务内，避免并发重复退款
+        cur.execute(
+            """
+            SELECT si.Quantity AS SoldQty, si.UnitPrice, p.ProductName,
+                   IFNULL(r.RefundedQty, 0) AS RefundedQty
+            FROM SaleItems si
+            JOIN Products p ON si.ProductID = p.ProductID
+            LEFT JOIN (
+                SELECT SaleID, ProductID, SUM(Quantity) AS RefundedQty FROM Refunds GROUP BY SaleID, ProductID
+            ) r ON si.SaleID = r.SaleID AND si.ProductID = r.ProductID
+            WHERE si.SaleID = ? AND si.ProductID = ?
+            """,
+            [sid, pid],
+        )
+        item = cur.fetchone()
+        if not item:
+            raise ApiError("原销售单中不存在该商品，无法退款")
+        left = item["SoldQty"] - item["RefundedQty"]
+        if qty > left:
+            raise ApiError(f"退款数量超出可退数量，该商品剩余可退 {left} 件")
+        price = float(item["UnitPrice"])
+        amount = round(qty * price, 2)
         cur.execute(
             """
             INSERT INTO Refunds (SaleID, ProductID, Quantity, RefundAmount, Reason, ReasonCategory, Restock, Operator)
-            OUTPUT INSERTED.RefundID VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            sid, pid, qty, amount, reason, category, 1 if restock else 0, operator,
+            (sid, pid, qty, amount, reason, category, 1 if restock else 0, operator),
         )
-        rid = cur.fetchval()
+        rid = cur.lastrowid
         aid = None
         if restock:
-            cur.execute("UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?", qty, pid)
+            cur.execute("UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?", (qty, pid))
         else:
             # 不可上架：退款 +N 同时报损 -N，库存净不变
             cur.execute(
-                "INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator) OUTPUT INSERTED.AdjustID VALUES (?, ?, ?, ?)",
-                pid, -qty, f"退货下架报损（退款 #{rid}）", operator,
+                "INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator) VALUES (?, ?, ?, ?)",
+                (pid, -qty, f"退货下架报损（退款 #{rid}）", operator),
             )
-            aid = cur.fetchval()
+            aid = cur.lastrowid
     return jsonify({
         "status": "success",
         "message": "退款办理成功",
@@ -747,7 +794,7 @@ def refund_list():
     if kw:
         like = f"%{kw}%"
         where = (" WHERE (p.ProductName LIKE ? OR r.Reason LIKE ? OR r.ReasonCategory LIKE ?"
-                 " OR CAST(r.SaleID AS VARCHAR(20)) LIKE ? OR CAST(r.RefundID AS VARCHAR(20)) LIKE ?"
+                 " OR CAST(r.SaleID AS TEXT) LIKE ? OR CAST(r.RefundID AS TEXT) LIKE ?"
                  " OR r.Operator LIKE ? OR p.Pinyin LIKE ? OR p.PinyinInitials LIKE ?)")
         args = [like] * 8
     if request.args.get("page") is None:
@@ -755,9 +802,9 @@ def refund_list():
     page, size = page_args()
     stat = q_one(
         """
-        SELECT COUNT(*) AS n, ISNULL(SUM(r.RefundAmount), 0) AS amount,
-               ISNULL(SUM(CASE WHEN r.Restock = 1 THEN 1 ELSE 0 END), 0) AS restocked,
-               ISNULL(SUM(CASE WHEN r.Restock = 0 THEN 1 ELSE 0 END), 0) AS written
+        SELECT COUNT(*) AS n, IFNULL(SUM(r.RefundAmount), 0) AS amount,
+               IFNULL(SUM(CASE WHEN r.Restock = 1 THEN 1 ELSE 0 END), 0) AS restocked,
+               IFNULL(SUM(CASE WHEN r.Restock = 0 THEN 1 ELSE 0 END), 0) AS written
         FROM Refunds r JOIN Products p ON r.ProductID = p.ProductID
         """ + where,
         args,
@@ -766,8 +813,8 @@ def refund_list():
     pages = max(1, (total + size - 1) // size)
     page = min(page, pages)
     rows = q_all(
-        base + where + " ORDER BY r.RefundTime DESC, r.RefundID DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
-        args + [(page - 1) * size, size],
+        base + where + " ORDER BY r.RefundTime DESC, r.RefundID DESC LIMIT ? OFFSET ?",
+        args + [size, (page - 1) * size],
     )
     return jsonify({
         "items": rows, "page": page, "page_size": size, "total": total, "total_pages": pages,
@@ -786,21 +833,27 @@ def adjust():
     if qty == 0:
         raise ApiError("调整数量不能为 0（盘盈填正数，报损/盘亏填负数）")
     reason = text(data.get("Reason"), "调整原因", 100)
-    operator = text(data.get("Operator"), "操作员", 20, required=False) or g.user["username"]
-    p = q_one("SELECT ProductName, Stock FROM Products WHERE ProductID = ?", [pid])
-    if not p:
-        raise ApiError("商品不存在", 404)
-    before = int(p["Stock"])
-    after = before + qty
-    if after < 0:
-        raise ApiError(f"调整后库存不能为负数：当前库存 {before}，调整数量 {qty}")
+    operator = g.user["username"]
     with tx() as cur:
+        cur.execute("SELECT ProductName, Stock FROM Products WHERE ProductID = ?", [pid])
+        p = cur.fetchone()
+        if not p:
+            raise ApiError("商品不存在", 404)
+        before = int(p["Stock"])
+        after = before + qty
+        if after < 0:
+            raise ApiError(f"调整后库存不能为负数：当前库存 {before}，调整数量 {qty}")
         cur.execute(
-            "INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator) OUTPUT INSERTED.AdjustID VALUES (?, ?, ?, ?)",
-            pid, qty, reason, operator,
+            "INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator) VALUES (?, ?, ?, ?)",
+            (pid, qty, reason, operator),
         )
-        aid = cur.fetchval()
-        cur.execute("UPDATE Products SET Stock = Stock + ? WHERE ProductID = ?", qty, pid)
+        aid = cur.lastrowid
+        cur.execute(
+            "UPDATE Products SET Stock = Stock + ? WHERE ProductID = ? AND Stock + ? >= 0",
+            (qty, pid, qty),
+        )
+        if cur.rowcount != 1:
+            raise ApiError("库存已变化，请刷新后重试")
     return jsonify({
         "status": "success",
         "message": "库存调整成功",
@@ -821,9 +874,9 @@ def audit_rows():
         """
         SELECT p.ProductID, p.ProductName, p.Pinyin, p.PinyinInitials,
                p.InitialStock, p.Stock AS CurrentStock,
-               ISNULL(i.qty, 0) AS TotalPurchaseQty, ISNULL(i.cost, 0) AS TotalPurchaseCost,
-               ISNULL(s.qty, 0) AS TotalSaleQty, ISNULL(s.amount, 0) AS TotalSaleRevenue,
-               ISNULL(r.qty, 0) AS RefundQty, ISNULL(a.qty, 0) AS AdjustQty
+               IFNULL(i.qty, 0) AS TotalPurchaseQty, IFNULL(i.cost, 0) AS TotalPurchaseCost,
+               IFNULL(s.qty, 0) AS TotalSaleQty, IFNULL(s.amount, 0) AS TotalSaleRevenue,
+               IFNULL(r.qty, 0) AS RefundQty, IFNULL(a.qty, 0) AS AdjustQty
         FROM Products p
         LEFT JOIN (
             SELECT ProductID, SUM(Quantity) AS qty, SUM(Quantity * UnitPrice) AS cost
@@ -849,14 +902,14 @@ def day_stats(day):
     d1 = (day + timedelta(days=1)).strftime("%Y-%m-%d")
     sale = q_one(
         """
-        SELECT ISNULL(SUM(TotalAmount), 0) AS sales, COUNT(*) AS orders,
-               ISNULL(SUM(CustomerCount), 0) AS customers
+        SELECT IFNULL(SUM(TotalAmount), 0) AS sales, COUNT(*) AS orders,
+               IFNULL(SUM(CustomerCount), 0) AS customers
         FROM SalesOrders WHERE SaleTime >= ? AND SaleTime < ?
         """,
         [d0, d1],
     )
     refund = q_one(
-        "SELECT ISNULL(SUM(RefundAmount), 0) AS amount, COUNT(*) AS cnt FROM Refunds WHERE RefundTime >= ? AND RefundTime < ?",
+        "SELECT IFNULL(SUM(RefundAmount), 0) AS amount, COUNT(*) AS cnt FROM Refunds WHERE RefundTime >= ? AND RefundTime < ?",
         [d0, d1],
     )
     return {
@@ -873,10 +926,10 @@ def trend_days(today):
     end = today + timedelta(days=1)
     rows = q_all(
         """
-        SELECT CAST(SaleTime AS DATE) AS d, SUM(TotalAmount) AS sales,
+        SELECT date(SaleTime) AS d, SUM(TotalAmount) AS sales,
                COUNT(*) AS orders, SUM(CustomerCount) AS customers
         FROM SalesOrders WHERE SaleTime >= ? AND SaleTime < ?
-        GROUP BY CAST(SaleTime AS DATE)
+        GROUP BY date(SaleTime)
         """,
         [start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")],
     )
@@ -909,10 +962,12 @@ def trend_months(today):
     end = (today + timedelta(days=1)).strftime("%Y-%m-%d")
     rows = q_all(
         """
-        SELECT YEAR(SaleTime) AS y, MONTH(SaleTime) AS m, SUM(TotalAmount) AS sales,
+        SELECT CAST(strftime('%Y', SaleTime) AS INTEGER) AS y,
+               CAST(strftime('%m', SaleTime) AS INTEGER) AS m,
+               SUM(TotalAmount) AS sales,
                COUNT(*) AS orders, SUM(CustomerCount) AS customers
         FROM SalesOrders WHERE SaleTime >= ? AND SaleTime < ?
-        GROUP BY YEAR(SaleTime), MONTH(SaleTime)
+        GROUP BY strftime('%Y', SaleTime), strftime('%m', SaleTime)
         """,
         [start, end],
     )
@@ -938,19 +993,19 @@ def dashboard():
     ye = (today + timedelta(days=1)).strftime("%Y-%m-%d")
     year_sale = q_one(
         """
-        SELECT ISNULL(SUM(TotalAmount), 0) AS sales, COUNT(*) AS orders,
-               ISNULL(SUM(CustomerCount), 0) AS customers
+        SELECT IFNULL(SUM(TotalAmount), 0) AS sales, COUNT(*) AS orders,
+               IFNULL(SUM(CustomerCount), 0) AS customers
         FROM SalesOrders WHERE SaleTime >= ? AND SaleTime < ?
         """,
         [ys, ye],
     )
     year_refund = q_one(
-        "SELECT ISNULL(SUM(RefundAmount), 0) AS amount, COUNT(*) AS cnt FROM Refunds WHERE RefundTime >= ? AND RefundTime < ?",
+        "SELECT IFNULL(SUM(RefundAmount), 0) AS amount, COUNT(*) AS cnt FROM Refunds WHERE RefundTime >= ? AND RefundTime < ?",
         [ys, ye],
     )
     year_cost = q_one(
         """
-        SELECT ISNULL(SUM(si.Quantity * p.PurchasePrice), 0) AS cost
+        SELECT IFNULL(SUM(si.Quantity * p.PurchasePrice), 0) AS cost
         FROM SaleItems si
         JOIN SalesOrders so ON so.SaleID = si.SaleID
         JOIN Products p ON p.ProductID = si.ProductID
@@ -1000,7 +1055,7 @@ def restock_data():
         SELECT si.ProductID, SUM(si.Quantity) / 7.0 AS avg_qty
         FROM SaleItems si
         JOIN SalesOrders so ON si.SaleID = so.SaleID
-        WHERE so.SaleTime >= DATEADD(DAY, -7, GETDATE())
+        WHERE so.SaleTime >= datetime('now', 'localtime', '-7 days')
         GROUP BY si.ProductID
         """
     )
@@ -1009,14 +1064,14 @@ def restock_data():
     rows = q_all(
         """
         SELECT p.ProductID, p.ProductName, p.Stock, p.PurchasePrice,
-               lp.ExpireDate AS LastExpire
+               (
+                   SELECT pi.ExpireDate
+                   FROM PurchaseItems pi JOIN PurchaseOrders po ON po.OrderID = pi.OrderID
+                   WHERE pi.ProductID = p.ProductID
+                   ORDER BY po.OrderTime DESC, pi.ItemID DESC
+                   LIMIT 1
+               ) AS LastExpire
         FROM Products p
-        OUTER APPLY (
-            SELECT TOP 1 pi.ExpireDate
-            FROM PurchaseItems pi JOIN PurchaseOrders po ON po.OrderID = pi.OrderID
-            WHERE pi.ProductID = p.ProductID
-            ORDER BY po.OrderTime DESC, pi.ItemID DESC
-        ) lp
         ORDER BY p.ProductID
         """
     )
@@ -1043,9 +1098,9 @@ def restock_data():
             JOIN Products p ON p.ProductID = b.ProductID
         )
         SELECT ProductID, MAX(total) AS total,
-               SUM(CASE WHEN ExpireDate IS NOT NULL AND ExpireDate < CAST(GETDATE() AS DATE)
+               SUM(CASE WHEN ExpireDate IS NOT NULL AND ExpireDate < date('now', 'localtime')
                         THEN left_qty ELSE 0 END) AS expired_left,
-               SUM(CASE WHEN ExpireDate IS NULL OR ExpireDate >= CAST(GETDATE() AS DATE)
+               SUM(CASE WHEN ExpireDate IS NULL OR ExpireDate >= date('now', 'localtime')
                         THEN left_qty ELSE 0 END) AS valid_left
         FROM r
         GROUP BY ProductID
