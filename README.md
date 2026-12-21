@@ -170,22 +170,49 @@ python -m pytest -q
 
 ```
 Dr.white/
-├─ app.py                 后端接口（waitress 启动）
+├─ app.py                 启动入口（create_app + waitress）
+├─ supermarket/           后端应用包
+│  ├─ __init__.py         create_app、安全头、统一错误处理
+│  ├─ config.py           环境变量与常量
+│  ├─ db.py               SQLite 连接、查询、事务、schema 与文件锁
+│  ├─ security.py         密码/会话/权限装饰器/登录限流
+│  ├─ validators.py       请求参数与金额校验
+│  └─ routes/             按业务拆分的 Blueprint
+│     ├─ auth.py          登录、登出、改密
+│     ├─ products.py      商品、批次
+│     ├─ purchases.py     进货
+│     ├─ sales.py         收银、账单、导出
+│     ├─ refunds.py       退款
+│     ├─ inventory.py     库存调整
+│     ├─ stats.py         看板、审核、推荐、操作员统计
+│     └─ misc.py          健康检查与首页
 ├─ supermarket.db         SQLite 数据库（seed.py 生成，随仓库提交）
 ├─ static/
-│  ├─ index.html          前端页面
+│  ├─ index.html          页面结构
+│  ├─ css/app.css         页面样式
+│  ├─ js/core.js          状态、通用工具、登录与页面切换
+│  ├─ js/checkout.js      收银台
+│  ├─ js/dashboard.js     看板
+│  ├─ js/products.js      商品/批次/密码/库存调整
+│  ├─ js/purchase.js      进货
+│  ├─ js/sales.js         销售账单
+│  ├─ js/refunds.js       退款
+│  ├─ js/audit.js         审核与推荐
+│  ├─ js/main.js          小票与启动初始化
 │  └─ *.min.js / *.min.css Bootstrap、ECharts 本地文件
 ├─ sql/
 │  ├─ schema.sql          SQLite 建表脚本
 │  ├─ seed.py             重建数据库并生成一年演示流水
 │  ├─ seed_data.py        演示商品/供应商常量
 │  └─ snapshot.py         生成可提交的数据库快照
-├─ tests/                 pytest 接口测试
+├─ tests/                 pytest 接口与数据库运维测试
 ├─ .github/workflows/     CI
 ├─ requirements.txt
 ├─ requirements-dev.txt
 └─ README.md
 ```
+
+后端按“入口 → 应用工厂 → Blueprint → 共享基础设施”分层：`app.py` 只负责启动，`supermarket/__init__.py` 创建 Flask 应用并注册蓝图，路由按业务拆分，数据库、鉴权、校验集中在独立模块。前端按页面功能拆成多个经典脚本，保持无构建、离线可用的同时降低单文件体积。
 
 ## 说明
 
