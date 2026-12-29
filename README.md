@@ -38,6 +38,22 @@ python sql/seed.py
 
 登录后可在侧边栏「修改密码」。重建数据时可用环境变量覆盖密码：`ADMIN_PASSWORD`、`CASHIER_PASSWORD`。
 
+## 演示数据自动补齐
+
+默认关闭；演示环境可用以下方式启用：
+
+```bash
+DEMO_AUTO_DATA=1 python app.py
+```
+
+启用后：
+
+- 数据库为空时，启动阶段自动生成完整的一年期演示数据。
+- 数据库已有数据但最新销售日期早于今天时，启动时只补齐缺失日期的销售、进货、退款和库存调整，不删除已有商品、单据和密码。
+- 服务运行期间后台线程每 5 分钟检查一次，跨天后自动补齐当天数据。
+- 增量生成在事务内完成，保持库存非负且账实勾稽差异为 0；重复执行不会重复生成同一天数据。
+- 生产环境不要开启；自动补齐会让受版本控制的 `supermarket.db` 产生变更，提交前仍需停服执行 `python sql/snapshot.py`。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -48,6 +64,7 @@ python sql/seed.py
 | `THREADS` | `8` | waitress 工作线程数 |
 | `TRUST_PROXY` | `0` | 位于 Caddy/Nginx 后设为 `1`，启用 X-Forwarded-* |
 | `TOKEN_TTL_HOURS` | `12` | 登录令牌有效期 |
+| `DEMO_AUTO_DATA` | `0` | 设为 `1` 时启用演示数据自动补齐（启动时及每天） |
 | `LOGIN_MAX_FAILURES` | `5` | 同一 IP + 用户名窗口内允许的失败次数 |
 | `LOGIN_WINDOW_SECONDS` | `300` | 登录失败计数窗口 |
 

@@ -305,6 +305,68 @@ def build_purchases(plan):
     return order_rows, item_rows
 
 
+def populate(conn):
+    """向已建表的空数据库写入全部演示数据（不删除数据库）。"""
+    seed_products(conn)
+    orders = build_orders()
+    sale_rows, item_rows, refund_rows, sold = build_sales(orders)
+    adj_rows = build_adjustments(refund_rows)
+    plan = build_plan(sold, refund_rows, adj_rows)
+    purchase_orders, purchase_items = build_purchases(plan)
+
+    conn.executemany(
+        "UPDATE Products SET Stock = ?, InitialStock = ? WHERE ProductID = ?",
+        [(final, initial, pid) for pid, (final, _p, initial) in plan.items()],
+    )
+    conn.executemany(
+        """
+        INSERT INTO PurchaseOrders (OrderID, Supplier, TotalAmount, Operator, OrderTime)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        purchase_orders,
+    )
+    conn.executemany(
+        """
+        INSERT INTO PurchaseItems
+            (OrderID, ProductID, Quantity, UnitPrice, ProduceDate, ShelfLifeDays)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        purchase_items,
+    )
+    conn.executemany(
+        """
+        INSERT INTO SalesOrders
+            (SaleID, TotalAmount, PayMethod, CustomerCount, SaleTime, Operator)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        sale_rows,
+    )
+    conn.executemany(
+        """
+        INSERT INTO SaleItems (SaleID, ProductID, Quantity, UnitPrice, SubTotal)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [(sid, pid, qty, price, sub) for sid, pid, qty, price, sub, _t in item_rows],
+    )
+    conn.executemany(
+        """
+        INSERT INTO Refunds
+            (RefundID, SaleID, ProductID, Quantity, RefundAmount, Reason,
+             ReasonCategory, Restock, RefundTime, Operator)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        refund_rows,
+    )
+    conn.executemany(
+        """
+        INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator, AdjustTime)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        adj_rows,
+    )
+    conn.commit()
+
+
 def main():
     if not os.path.exists(SCHEMA_PATH):
         raise SystemExit(f"找不到建表脚本：{SCHEMA_PATH}")
@@ -320,64 +382,7 @@ def main():
         conn.execute("PRAGMA foreign_keys = ON")
         create_schema(conn)
 
-        seed_products(conn)
-        orders = build_orders()
-        sale_rows, item_rows, refund_rows, sold = build_sales(orders)
-        adj_rows = build_adjustments(refund_rows)
-        plan = build_plan(sold, refund_rows, adj_rows)
-        purchase_orders, purchase_items = build_purchases(plan)
-
-        conn.executemany(
-            "UPDATE Products SET Stock = ?, InitialStock = ? WHERE ProductID = ?",
-            [(final, initial, pid) for pid, (final, _p, initial) in plan.items()],
-        )
-        conn.executemany(
-            """
-            INSERT INTO PurchaseOrders (OrderID, Supplier, TotalAmount, Operator, OrderTime)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            purchase_orders,
-        )
-        conn.executemany(
-            """
-            INSERT INTO PurchaseItems
-                (OrderID, ProductID, Quantity, UnitPrice, ProduceDate, ShelfLifeDays)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            purchase_items,
-        )
-        conn.executemany(
-            """
-            INSERT INTO SalesOrders
-                (SaleID, TotalAmount, PayMethod, CustomerCount, SaleTime, Operator)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            sale_rows,
-        )
-        conn.executemany(
-            """
-            INSERT INTO SaleItems (SaleID, ProductID, Quantity, UnitPrice, SubTotal)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            [(sid, pid, qty, price, sub) for sid, pid, qty, price, sub, _t in item_rows],
-        )
-        conn.executemany(
-            """
-            INSERT INTO Refunds
-                (RefundID, SaleID, ProductID, Quantity, RefundAmount, Reason,
-                 ReasonCategory, Restock, RefundTime, Operator)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            refund_rows,
-        )
-        conn.executemany(
-            """
-            INSERT INTO StockAdjustments (ProductID, Quantity, Reason, Operator, AdjustTime)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            adj_rows,
-        )
-        conn.commit()
+        populate(conn)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
         conn.execute("PRAGMA journal_mode = WAL")

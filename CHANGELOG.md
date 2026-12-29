@@ -2,10 +2,10 @@
 
 本文档汇总本项目从初始 SQL Server 版本到当前版本的完整改造，按主题归类，便于后续维护和答辩说明。
 
-- 总结时间：2026-12-21
+- 总结时间：2026-12-29
 - 当前提交：`4e0cf83`
 - 技术栈：Flask 3.1.3 + SQLite（WAL）+ waitress 3.0.2 + Caddy/Nginx + 原生 JavaScript
-- 测试状态：`21 passed`（pytest）
+- 测试状态：`24 passed`（pytest）
 
 ## 提交记录
 
@@ -216,7 +216,7 @@ static/
   - `tests/test_api.py`
   - `tests/test_api_extra.py`
   - `tests/test_db_ops.py`
-- 测试总数：**21 个**
+- 测试总数：**24 个**
 - 覆盖内容：
   - 登录、限流、权限、改密会话失效
   - 商品新增/编辑、期初库存与审核
@@ -280,7 +280,7 @@ python -m compileall app.py supermarket
 
 当前实测结果：
 
-- `21 passed`
+- `24 passed`
 - Python 编译通过
 - 所有前端 JS 通过 `node --check`
 - waitress 启动后 `/api/health`、首页、登录接口正常
@@ -288,7 +288,18 @@ python -m compileall app.py supermarket
 - 并发收银无超卖
 - 快照 `integrity_check=ok`
 
-## 11. 已知限制与后续方向
+## 11. 演示数据自动补齐
+
+- 新增 `supermarket/demo.py`，由 `DEMO_AUTO_DATA=1` 控制，默认关闭。
+- 启动时：空库自动调用 `sql/seed.py` 的 `populate()` 生成完整演示数据；已有数据则只补齐缺失日期。
+- 运行期间：后台 daemon 线程每 5 分钟检查一次，跨天后自动补齐当天数据。
+- 增量生成内容：销售单、销售明细、缺货商品的进货单、按比例退款、自动报损与少量库存调整；全部在一个 `BEGIN IMMEDIATE` 事务中完成。
+- 不删除已有商品、单据、用户密码和会话；重复执行同一天不会重复生成。
+- 保持账实勾稽差异为 0；已通过多日补齐、幂等性、空库全量生成测试。
+- `sql/seed.py` 拆出 `populate(conn)`，主流程仍保留全量重建能力；`sql/__init__.py` 使应用可复用 seed 生成函数。
+- 测试新增 `tests/test_demo_refresh.py` 3 个用例，总数达到 24 个。
+
+## 12. 已知限制与后续方向
 
 - 销售成本按商品当前参考进价估算，先进先出与临期分析仍是近似计算，未实现严格的批次剩余成本核算。
 - 新增商品时尚未自动生成拼音全拼和首字母。
