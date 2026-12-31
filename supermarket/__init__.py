@@ -4,7 +4,7 @@ from flask import Flask, jsonify, request
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from .config import STATIC_DIR, TRUST_PROXY
+from .config import DEMO_AUTO_DATA, STATIC_DIR, TRUST_PROXY
 from .errors import ApiError
 from .routes import register_blueprints
 
@@ -62,5 +62,14 @@ def create_app():
             return jsonify({"status": "error", "message": e.description}), e.code
         app.logger.exception(e)
         return jsonify({"status": "error", "message": "服务器内部错误，请稍后重试"}), 500
+
+    if DEMO_AUTO_DATA:
+        from . import demo
+
+        try:
+            demo.ensure_demo_data()
+        except Exception:
+            app.logger.exception("启动时自动生成演示数据失败")
+        demo.start_daily_refresh()
 
     return app
